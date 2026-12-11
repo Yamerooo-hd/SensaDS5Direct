@@ -3,7 +3,6 @@ using Nefarius.Drivers.HidHide;
 using Nefarius.ViGEm.Client;
 using Nefarius.ViGEm.Client.Targets;
 using Nefarius.ViGEm.Client.Targets.Xbox360;
-using Nefarius.ViGEm.Client.Targets.Xbox360.Exceptions;
 using System.Security.Principal;
 using SensaDS5Control.Core;
 
@@ -42,11 +41,10 @@ public sealed class WindowsVirtualXboxService : IVirtualXboxService
                 using var probeClient = new ViGEmClient();
                 vigem = true;
             }
-            catch (ViGEmBusNotFoundException ex)
+            catch (Exception ex)
             {
                 err = ex.Message;
             }
-            catch { }
         }
 
         try
@@ -85,16 +83,12 @@ public sealed class WindowsVirtualXboxService : IVirtualXboxService
                 errorMessage = null;
                 return true;
             }
-            catch (ViGEmBusNotFoundException)
-            {
-                ClearHidHideRuleLocked();
-                errorMessage = "ViGEmBus driver is not installed. Install ViGEmBus to enable virtual Xbox 360 mode.";
-                return false;
-            }
             catch (Exception ex)
             {
                 ClearHidHideRuleLocked();
-                errorMessage = ex.Message;
+                errorMessage = ex.GetType().Name.Contains("NotFound", StringComparison.OrdinalIgnoreCase)
+                    ? "ViGEmBus driver is not installed. Install ViGEmBus to enable virtual Xbox 360 mode."
+                    : ex.Message;
                 return false;
             }
         }
