@@ -99,7 +99,8 @@ public sealed class WindowsPlatformServices : IPlatformServices
                         ProductId: attr.ProductID,
                         InputReportLength: caps.InputReportByteLength,
                         OutputReportLength: caps.OutputReportByteLength,
-                        InstanceId: instId));
+                        InstanceId: instId,
+                        FeatureReportLength: caps.FeatureReportByteLength));
                 }
             }
         }
@@ -178,6 +179,7 @@ public sealed class WindowsPlatformServices : IPlatformServices
     }
 
     public IVirtualXboxService CreateVirtualXboxService() => new WindowsVirtualXboxService();
+    public IAudioHapticsService CreateAudioHapticsService() => new WindowsAudioHapticsService();
 
     public (uint Pid, string ProcessName, string? ExePath)? GetForegroundProcessInfo()
         => GameSupportDetector.GetForegroundProcessInfo();
@@ -407,6 +409,7 @@ public sealed class WindowsPlatformServices : IPlatformServices
     {
         private readonly SafeFileHandle _handle;
         private readonly FileStream _stream;
+        private readonly object _writeLock = new();
         private volatile bool _disposed;
 
         public bool IsOpen => !_disposed && !_handle.IsInvalid && !_handle.IsClosed;
@@ -414,6 +417,7 @@ public sealed class WindowsPlatformServices : IPlatformServices
         public string DeviceName { get; }
         public int InputReportLength { get; }
         public int OutputReportLength { get; }
+        public int FeatureReportLength { get; }
 
         public WindowsDirectDualSenseTransport(SafeFileHandle handle, DirectControllerProbe probe)
         {
@@ -421,7 +425,10 @@ public sealed class WindowsPlatformServices : IPlatformServices
             IsBluetooth = probe.IsBluetooth;
             DeviceName = probe.DisplayName;
             InputReportLength = Math.Max(probe.InputReportLength, probe.IsBluetooth ? 78 : 64);
-            OutputReportLength = Math.Max(probe.OutputReportLength, probe.IsBluetooth ? 78 : 48);
+            OutputReportLength = probe.IsBluetooth
+                ? 78
+                : Math.Max(probe.OutputReportLength, 48);
+            FeatureReportLength = Math.Max(probe.FeatureReportLength, 41);
             _stream = new FileStream(handle, FileAccess.ReadWrite, Math.Max(128, InputReportLength), isAsync: true);
         }
 
@@ -433,26 +440,46 @@ public sealed class WindowsPlatformServices : IPlatformServices
 
         public bool WriteOutputReport(byte[] report)
         {
-            if (!IsOpen) return false;
-            var buf = report.Length == OutputReportLength ? report : ResizePad(report, OutputReportLength);
-            try
+            if (!IsOpen || report.Length == 0) return false;
+            int targetLen = IsBluetooth && report[0] == 0x31 ? 78 : OutputReportLength;
+            var buf = report.Length == targetLen ? report : ResizePad(report, targetLen);
+            lock (_writeLock)
             {
-                using var cts = new CancellationTokenSource(300);
-                _stream.WriteAsync(buf, 0, buf.Length, cts.Token).GetAwaiter().GetResult();
-                return true;
-            }
-            catch
-            {
-                if (_disposed || _handle.IsInvalid || _handle.IsClosed) return false;
-                try { return HidD_SetOutputReport(_handle, buf, (uint)buf.Length); }
-                catch { return false; }
+                if (!IsOpen) return false;
+                try
+                {
+                    using var cts = new CancellationTokenSource(300);
+                    _stream.WriteAsync(buf, 0, buf.Length, cts.Token).GetAwaiter().GetResult();
+                    return true;
+                }
+                catch
+                {
+                    if (_disposed || _handle.IsInvalid || _handle.IsClosed) return false;
+                    try { return HidD_SetOutputReport(_handle, buf, (uint)buf.Length); }
+                    catch { return false; }
+                }
             }
         }
 
         public bool GetFeatureReport(byte[] report)
         {
-            if (!IsOpen) return false;
-            try { return HidD_GetFeature(_handle, report, (uint)report.Length); }
+            if (!IsOpen || report.Length == 0) return false;
+            try
+            {
+                if (HidD_GetFeature(_handle, report, (uint)report.Length))
+                    return true;
+                if (FeatureReportLength > report.Length)
+                {
+                    var padded = new byte[FeatureReportLength];
+                    padded[0] = report[0];
+                    if (HidD_GetFeature(_handle, padded, (uint)padded.Length))
+                    {
+                        Buffer.BlockCopy(padded, 0, report, 0, report.Length);
+                        return true;
+                    }
+                }
+                return false;
+            }
             catch { return false; }
         }
 

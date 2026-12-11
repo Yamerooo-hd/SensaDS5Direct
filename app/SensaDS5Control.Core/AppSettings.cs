@@ -16,6 +16,8 @@ public sealed class AppSettings
 
     public int SpeakerVolumePct { get; set; } = 100;
     public int SpeakerGain { get; set; } = 6;
+    public int AudioHapticsMode { get; set; } = 1; // 0=Off, 1=Smart (When Game Idle / DualSense), 2=Always Blend
+    public int AudioHapticsGainPct { get; set; } = 100;
 
     // Virtual Xbox 360 & Game Auto-Switch settings
     public int OutputMode { get; set; } = 0; // 0=Auto (Per-Game), 1=DualSense (Native), 2=Xbox 360 (Virtual)
@@ -69,6 +71,8 @@ public sealed class AppSettings
                 var s = JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(FilePath)) ?? new();
                 s.SpeakerVolumePct = Math.Clamp(s.SpeakerVolumePct, 0, 100);
                 s.SpeakerGain = Math.Clamp(s.SpeakerGain, 1, 7);
+                s.AudioHapticsMode = Math.Clamp(s.AudioHapticsMode, 0, 2);
+                s.AudioHapticsGainPct = Math.Clamp(s.AudioHapticsGainPct, 20, 250);
                 s.OutputMode = Math.Clamp(s.OutputMode, 0, 2);
                 s.StickDeadzonePct = Math.Clamp(s.StickDeadzonePct, 0, 25);
                 s.StickCurve = Math.Clamp(s.StickCurve, 0, 2);
