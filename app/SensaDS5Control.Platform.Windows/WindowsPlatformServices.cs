@@ -144,6 +144,7 @@ public sealed class WindowsPlatformServices : IPlatformServices
     public IDirectDualSenseTransport? OpenDirectDualSense(DirectControllerProbe probe, bool exclusive = false)
     {
         SafeFileHandle? handle = null;
+        bool gotExclusive = false;
         if (exclusive)
         {
             handle = CreateFileW(
@@ -154,7 +155,11 @@ public sealed class WindowsPlatformServices : IPlatformServices
                 OPEN_EXISTING,
                 FILE_FLAG_OVERLAPPED,
                 nint.Zero);
-            if (handle.IsInvalid)
+            if (!handle.IsInvalid)
+            {
+                gotExclusive = true;
+            }
+            else
             {
                 handle.Dispose();
                 handle = null;
@@ -175,7 +180,7 @@ public sealed class WindowsPlatformServices : IPlatformServices
             handle.Dispose();
             return null;
         }
-        return new WindowsDirectDualSenseTransport(handle, probe);
+        return new WindowsDirectDualSenseTransport(handle, probe, gotExclusive);
     }
 
     public IVirtualXboxService CreateVirtualXboxService() => new WindowsVirtualXboxService();
@@ -428,15 +433,17 @@ public sealed class WindowsPlatformServices : IPlatformServices
 
         public bool IsOpen => !_disposed && !_handle.IsInvalid && !_handle.IsClosed;
         public bool IsBluetooth { get; }
+        public bool IsExclusive { get; }
         public string DeviceName { get; }
         public int InputReportLength { get; }
         public int OutputReportLength { get; }
         public int FeatureReportLength { get; }
 
-        public WindowsDirectDualSenseTransport(SafeFileHandle handle, DirectControllerProbe probe)
+        public WindowsDirectDualSenseTransport(SafeFileHandle handle, DirectControllerProbe probe, bool isExclusive)
         {
             _handle = handle;
             IsBluetooth = probe.IsBluetooth;
+            IsExclusive = isExclusive;
             DeviceName = probe.DisplayName;
             InputReportLength = Math.Max(probe.InputReportLength, probe.IsBluetooth ? 78 : 64);
             OutputReportLength = probe.IsBluetooth

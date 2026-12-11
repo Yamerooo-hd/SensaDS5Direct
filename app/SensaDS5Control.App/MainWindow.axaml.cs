@@ -599,10 +599,22 @@ public partial class MainWindow : Window
     private (bool WantXbox, string Reason) ResolveDesiredOutputMode()
     {
         int globalMode = Math.Clamp(_settings.OutputMode, 0, 2);
-        if (globalMode == 1) return (false, "Manual: DualSense (Native)");
-        if (globalMode == 2) return (true, "Manual: Virtual Xbox 360");
-
         var det = _lastGameDetection;
+        if (globalMode == 1)
+        {
+            string hint = det != null && det.Classification != GameInputClassification.NotGame
+                ? $"Manual: DualSense ({det.ProcessName} ignored — click Auto to switch per game)"
+                : "Manual: DualSense (Auto-Switch paused)";
+            return (false, hint);
+        }
+        if (globalMode == 2)
+        {
+            string hint = det != null && det.Classification != GameInputClassification.NotGame
+                ? $"Manual: Virtual Xbox 360 ({det.ProcessName})"
+                : "Manual: Virtual Xbox 360 (Auto-Switch paused)";
+            return (true, hint);
+        }
+
         if (det == null || det.Classification == GameInputClassification.NotGame)
             return (false, "Desktop / Non-Game → DualSense");
 
@@ -642,6 +654,8 @@ public partial class MainWindow : Window
                 activeXbox = await Task.Run(() => _xbox.TryStart(_direct.ActiveInstanceId, out startErr));
                 if (!activeXbox)
                     _direct.SetGameRumble(0, 0);
+                else if (!_xbox.IsPhysicalHidden && !_direct.IsExclusive)
+                    _ = PollDirectControllersAsync();
             }
             else
             {
@@ -866,7 +880,9 @@ public partial class MainWindow : Window
                 DashControllerDiagram.UpdateTelemetry(uiSample, _settings.LedR, _settings.LedG, _settings.LedB, _settings.LedOverride);
                 if (_activeNavIndex == 4)
                 {
-                    string hhWarn = xboxLive && !_xbox.IsPhysicalHidden ? " • HidHide OFF (game may read physical DS5)" : "";
+                    string hhWarn = xboxLive && !_xbox.IsPhysicalHidden
+                        ? $" • Excl={(_direct.IsExclusive ? "YES" : "NO (Install HidHide)")}"
+                        : "";
                     HapticDiagTxt.Text = $"ViGEm Rumble In: L={_direct.LiveGameRumbleL} R={_direct.LiveGameRumbleR} ({_direct.XboxFeedbackCount} pkts) • Impulse Out: L2={_direct.LiveImpPctL}% R2={_direct.LiveImpPctR}%{hhWarn}";
                 }
                 if (_activeNavIndex == 3)

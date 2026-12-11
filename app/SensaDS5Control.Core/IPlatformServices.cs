@@ -46,6 +46,7 @@ public interface IDirectDualSenseTransport : IDisposable
 {
     bool IsOpen { get; }
     bool IsBluetooth { get; }
+    bool IsExclusive { get; }
     string DeviceName { get; }
     int InputReportLength { get; }
     int OutputReportLength { get; }
