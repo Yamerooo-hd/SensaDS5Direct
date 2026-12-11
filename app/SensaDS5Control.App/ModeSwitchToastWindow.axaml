@@ -1,5 +1,5 @@
 <Window xmlns="https://github.com/avaloniaui"
-        xmlns:x="https://github.com/winfx/2006/xaml"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         x:Class="SensaDS5Control.App.ModeSwitchToastWindow"
         Width="330" Height="74"
         SystemDecorations="None"
