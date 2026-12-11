@@ -37,7 +37,8 @@ public sealed class DirectDualSenseClient : IDisposable
     private long _lastGameRumbleMs;
     private byte _synthRumbleL;
     private byte _synthRumbleR;
-    private int _audioHapticsMode = 1; // 0=Off, 1=Smart, 2=Always Blend
+    private int _audioHapticsMode = 0; // 0=Off (Game Only), 1=Games Only (Bass/Impact), 2=All Audio
+    private volatile bool _audioGameFocused;
     private int _impulseMode = 1;
     private int _impulseStrengthPct = 85;
     private volatile byte _lastL2;
@@ -437,6 +438,18 @@ public sealed class DirectDualSenseClient : IDisposable
         RequestFlush();
     }
 
+    public void SetAudioGameFocused(bool inGame)
+    {
+        if (_audioGameFocused == inGame) return;
+        _audioGameFocused = inGame;
+        if (_audioHapticsMode == 1 && !inGame)
+        {
+            _synthRumbleL = 0;
+            _synthRumbleR = 0;
+            RequestFlush();
+        }
+    }
+
     public void SetAudioSynthRumble(byte left, byte right)
     {
         if (_audioHapticsMode == 0)
@@ -541,15 +554,12 @@ public sealed class DirectDualSenseClient : IDisposable
             _impulseTestPct = 0;
 
         bool recentGameRumble = (nowMs - Volatile.Read(ref _lastGameRumbleMs)) < 1200;
-        bool allowSynth = _audioHapticsMode == 2 || (_audioHapticsMode == 1 && !recentGameRumble);
+        bool allowSynth = _audioHapticsMode != 0 && !recentGameRumble && (_audioHapticsMode == 2 || _audioGameFocused);
         byte synthL = allowSynth ? _synthRumbleL : (byte)0;
         byte synthR = allowSynth ? _synthRumbleR : (byte)0;
 
-        byte gameOrSynthL = Math.Max(_gameRumbleL, synthL);
-        byte gameOrSynthR = Math.Max(_gameRumbleR, synthR);
-
-        byte effL = Math.Max(_rumbleL, gameOrSynthL);
-        byte effR = Math.Max(_rumbleR, gameOrSynthR);
+        byte effL = Math.Max(_rumbleL, Math.Max(_gameRumbleL, synthL));
+        byte effR = Math.Max(_rumbleR, Math.Max(_gameRumbleR, synthR));
 
         Span<byte> p = stackalloc byte[47];
         p.Clear();
@@ -580,7 +590,7 @@ public sealed class DirectDualSenseClient : IDisposable
         p[8] = _micLedMode;
         p[37] = (byte)(_speakerGain & 0x07);
 
-        ComputeDynamicImpulsePct(gameOrSynthL, gameOrSynthR, nowMs, out byte impLPct, out byte impRPct);
+        ComputeDynamicImpulsePct(_gameRumbleL, _gameRumbleR, nowMs, out byte impLPct, out byte impRPct);
 
         if (_trigROverride)
         {

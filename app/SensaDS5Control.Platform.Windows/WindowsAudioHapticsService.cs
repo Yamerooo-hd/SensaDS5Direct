@@ -281,23 +281,23 @@ public sealed class WindowsAudioHapticsService : IAudioHapticsService
         private float _lpPunchL, _lpPunchR;
         private float _envL, _envR;
         private float _slowEnvL, _slowEnvR;
-        private float _refPeak = 0.045f;
+        private float _refPeak = 0.28f;
         private float _smoothOutL, _smoothOutR;
 
         public LoopbackHapticDsp(uint sampleRate)
         {
             float sr = Math.Max(8000f, sampleRate);
-            _lpBassAlpha = 1f - MathF.Exp(-2f * MathF.PI * 140f / sr);
-            _lpPunchAlpha = 1f - MathF.Exp(-2f * MathF.PI * 420f / sr);
+            _lpBassAlpha = 1f - MathF.Exp(-2f * MathF.PI * 80f / sr);
+            _lpPunchAlpha = 1f - MathF.Exp(-2f * MathF.PI * 260f / sr);
         }
 
         public void TickSilence()
         {
-            _envL *= 0.80f;
-            _envR *= 0.80f;
-            _slowEnvL *= 0.96f;
-            _slowEnvR *= 0.96f;
-            _refPeak = MathF.Max(0.045f, _refPeak * 0.994f);
+            _envL *= 0.70f;
+            _envR *= 0.70f;
+            _slowEnvL *= 0.94f;
+            _slowEnvR *= 0.94f;
+            _refPeak = MathF.Max(0.24f, _refPeak * 0.996f);
         }
 
         public void ProcessBuffer(byte[] data, int frames, int channels, int bitsPerSample, bool isFloat)
@@ -359,42 +359,45 @@ public sealed class WindowsAudioHapticsService : IAudioHapticsService
 
             float rmsL = MathF.Sqrt((float)(sumSqL / frames));
             float rmsR = MathF.Sqrt((float)(sumSqR / frames));
-            float rawL = rmsL * 0.85f + peakL * 0.25f + transL * 0.55f;
-            float rawR = rmsR * 0.85f + peakR * 0.25f + transR * 0.55f;
+            // Emphasize transient hits + genuine sub-bass explosions rather than steady dialogue/music
+            float subL = MathF.Max(0f, rmsL - 0.040f);
+            float subR = MathF.Max(0f, rmsR - 0.040f);
+            float rawL = subL * 0.70f + transL * 0.75f;
+            float rawR = subR * 0.70f + transR * 0.75f;
 
-            _envL = rawL > _envL ? _envL + 0.65f * (rawL - _envL) : _envL + 0.25f * (rawL - _envL);
-            _envR = rawR > _envR ? _envR + 0.65f * (rawR - _envR) : _envR + 0.25f * (rawR - _envR);
+            _envL = rawL > _envL ? _envL + 0.65f * (rawL - _envL) : _envL + 0.35f * (rawL - _envL);
+            _envR = rawR > _envR ? _envR + 0.65f * (rawR - _envR) : _envR + 0.35f * (rawR - _envR);
 
             float maxEnv = MathF.Max(_envL, _envR);
             if (maxEnv > _refPeak)
-                _refPeak = MathF.Min(0.75f, _refPeak + 0.20f * (maxEnv - _refPeak));
+                _refPeak = MathF.Min(0.90f, _refPeak + 0.25f * (maxEnv - _refPeak));
             else
-                _refPeak = MathF.Max(0.045f, _refPeak * 0.996f);
+                _refPeak = MathF.Max(0.24f, _refPeak * 0.997f);
         }
 
         public (byte L, byte R, double PeakL, double PeakR) ComputeOutput(int gainPct)
         {
-            const float Floor = 0.011f;
+            const float Floor = 0.032f;
             float gain = gainPct / 100f;
 
             float Norm(float env)
             {
                 if (env <= Floor) return 0f;
-                float n = (env - Floor) / MathF.Max(0.025f, _refPeak - Floor);
+                float n = (env - Floor) / MathF.Max(0.12f, _refPeak - Floor);
                 return Math.Clamp(n * gain, 0f, 1f);
             }
 
             float targetL = Norm(_envL);
             float targetR = Norm(_envR);
 
-            _smoothOutL = targetL > _smoothOutL ? _smoothOutL + 0.65f * (targetL - _smoothOutL) : _smoothOutL * 0.72f;
-            _smoothOutR = targetR > _smoothOutR ? _smoothOutR + 0.65f * (targetR - _smoothOutR) : _smoothOutR * 0.72f;
+            _smoothOutL = targetL > _smoothOutL ? _smoothOutL + 0.65f * (targetL - _smoothOutL) : _smoothOutL * 0.58f;
+            _smoothOutR = targetR > _smoothOutR ? _smoothOutR + 0.65f * (targetR - _smoothOutR) : _smoothOutR * 0.58f;
 
-            if (_smoothOutL < 0.025f) _smoothOutL = 0f;
-            if (_smoothOutR < 0.025f) _smoothOutR = 0f;
+            if (_smoothOutL < 0.055f) _smoothOutL = 0f;
+            if (_smoothOutR < 0.055f) _smoothOutR = 0f;
 
-            byte bL = _smoothOutL <= 0f ? (byte)0 : (byte)Math.Clamp((int)MathF.Round(MathF.Pow(_smoothOutL, 0.85f) * 245f), 18, 255);
-            byte bR = _smoothOutR <= 0f ? (byte)0 : (byte)Math.Clamp((int)MathF.Round(MathF.Pow(_smoothOutR, 0.85f) * 245f), 18, 255);
+            byte bL = _smoothOutL <= 0f ? (byte)0 : (byte)Math.Clamp((int)MathF.Round(MathF.Pow(_smoothOutL, 1.10f) * 220f), 16, 255);
+            byte bR = _smoothOutR <= 0f ? (byte)0 : (byte)Math.Clamp((int)MathF.Round(MathF.Pow(_smoothOutR, 1.10f) * 220f), 16, 255);
             return (bL, bR, Math.Clamp(_smoothOutL * 100.0, 0.0, 100.0), Math.Clamp(_smoothOutR * 100.0, 0.0, 100.0));
         }
 

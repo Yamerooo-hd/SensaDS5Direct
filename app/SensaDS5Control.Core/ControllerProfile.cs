@@ -13,7 +13,7 @@ public sealed class ControllerProfile
     public int ImpulseTriggerStrengthPct { get; set; } = 85;
     public int SpeakerVolumePct { get; set; } = 100;
     public int SpeakerGain { get; set; } = 6;
-    public int AudioHapticsMode { get; set; } = 1;
+    public int SoundHapticsMode { get; set; } = 0;
     public int AudioHapticsGainPct { get; set; } = 100;
     public bool TouchpadMouse { get; set; }
     public bool TouchpadTapToClick { get; set; }
@@ -41,7 +41,7 @@ public sealed class ControllerProfile
         ImpulseTriggerStrengthPct = s.ImpulseTriggerStrengthPct,
         SpeakerVolumePct = s.SpeakerVolumePct,
         SpeakerGain = s.SpeakerGain,
-        AudioHapticsMode = s.AudioHapticsMode,
+        SoundHapticsMode = s.SoundHapticsMode,
         AudioHapticsGainPct = s.AudioHapticsGainPct,
         TouchpadMouse = s.TouchpadMouse,
         TouchpadTapToClick = s.TouchpadTapToClick,
@@ -68,7 +68,7 @@ public sealed class ControllerProfile
         s.ImpulseTriggerStrengthPct = ImpulseTriggerStrengthPct;
         s.SpeakerVolumePct = SpeakerVolumePct;
         s.SpeakerGain = SpeakerGain;
-        s.AudioHapticsMode = Math.Clamp(AudioHapticsMode, 0, 2);
+        s.SoundHapticsMode = Math.Clamp(SoundHapticsMode, 0, 2);
         s.AudioHapticsGainPct = AudioHapticsGainPct <= 0 ? 100 : Math.Clamp(AudioHapticsGainPct, 20, 250);
         s.TouchpadMouse = TouchpadMouse;
         s.TouchpadTapToClick = TouchpadTapToClick;

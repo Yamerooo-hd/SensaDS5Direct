@@ -210,9 +210,9 @@ public partial class MainWindow : Window
 
         AudioHapticsModeCombo.ItemsSource = new[]
         {
-            "Off (Game Rumble Only)",
-            "Smart (Audio Haptics When Game Idle)",
-            "Always Blend (Audio + Game Rumble)"
+            "Off (Game Rumble & Triggers Only)",
+            "Games Only (Sub-Bass & Impact Kicks)",
+            "All Audio (Sub-Bass & Impact Kicks)"
         };
 
         GyroActivationCombo.ItemsSource = new[]
@@ -291,7 +291,7 @@ public partial class MainWindow : Window
         SpeakerGainSlider.Value = _settings.SpeakerGain;
         SpeakerGainLabel.Text = $"{_settings.SpeakerGain} / 7";
 
-        int ahMode = Math.Clamp(_settings.AudioHapticsMode, 0, 2);
+        int ahMode = Math.Clamp(_settings.SoundHapticsMode, 0, 2);
         int ahGain = Math.Clamp(_settings.AudioHapticsGainPct, 20, 250);
         AudioHapticsModeCombo.SelectedIndex = ahMode;
         AudioHapticsGainSlider.Value = ahGain;
@@ -533,6 +533,7 @@ public partial class MainWindow : Window
 
                 var det = await Task.Run(() => _platform.InspectGameSupport(pid, procName, exePath, allowLiveModuleScan: true));
                 _lastGameDetection = det;
+                _direct.SetAudioGameFocused(det.Classification != GameInputClassification.NotGame);
 
                 // Optional per-game profile auto-switch on focus
                 if (_settings.AutoSwitchProfiles && !_loadingUi && !string.Equals(procName, _lastForegroundProc, StringComparison.OrdinalIgnoreCase))
@@ -693,8 +694,8 @@ public partial class MainWindow : Window
         _direct.SetSpeakerVolume(_settings.SpeakerVolumePct);
         _direct.SetSpeakerGain(_settings.SpeakerGain);
         _direct.SetMicLed(_settings.MicLedMode);
-        _direct.SetAudioHapticsMode(_settings.AudioHapticsMode);
-        _audioHaptics.SetConfig(_settings.AudioHapticsMode != 0, _settings.AudioHapticsGainPct);
+        _direct.SetAudioHapticsMode(_settings.SoundHapticsMode);
+        _audioHaptics.SetConfig(_settings.SoundHapticsMode != 0, _settings.AudioHapticsGainPct);
         _direct.SetImpulseConfig(_settings.ImpulseTriggerMode, _settings.ImpulseTriggerStrengthPct);
         if (_settings.LedOverride) _direct.SetLed(_settings.LedR, _settings.LedG, _settings.LedB);
         else _direct.SetLedAuto();
@@ -716,7 +717,7 @@ public partial class MainWindow : Window
                 PortBadgeTxt.Text = modeLabel;
                 AppliedStatusBadgeTxt.Text = $"Active Link: {deviceOrReason ?? modeLabel} — settings apply immediately.";
                 PushSavedProfileToDirect();
-                if (_settings.AudioHapticsMode != 0)
+                if (_settings.SoundHapticsMode != 0)
                     _audioHaptics.Start();
                 _ = ApplyEffectiveOutputModeAsync();
             }
@@ -1064,7 +1065,7 @@ public partial class MainWindow : Window
         int mode = Math.Clamp(AudioHapticsModeCombo.SelectedIndex, 0, 2);
         int gain = Math.Clamp((int)Math.Round(AudioHapticsGainSlider.Value), 20, 250);
         AudioHapticsGainLabel.Text = $"{gain}%";
-        _settings.AudioHapticsMode = mode;
+        _settings.SoundHapticsMode = mode;
         _settings.AudioHapticsGainPct = gain;
         _settings.Save();
 
