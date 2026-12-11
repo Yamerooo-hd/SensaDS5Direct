@@ -529,15 +529,18 @@
 
           <Border Classes="card">
             <StackPanel Spacing="10">
-              <TextBlock Classes="hdr" Text="Actuator &amp; Rumble Testers" />
+              <TextBlock Classes="hdr" Text="Actuator &amp; Haptic Waveform Testers" />
+              <TextBlock Classes="dim" Text="0x36 tests stream real 3 kHz HD DualSense haptic waveforms over Bluetooth; 0x31 tests classic dual rumble motors." TextWrapping="Wrap" />
               <WrapPanel Orientation="Horizontal">
-                <Button Content="Quick Crisp Pulse (220ms)" Click="OnTestQuickPulseClick" Margin="0,0,8,8" />
-                <Button Content="Balanced Buzz (650ms)" Click="OnTestMediumBuzzClick" Margin="0,0,8,8" />
-                <Button Content="Strong Rumble Thump (500ms)" Click="OnTestHeavyThumpClick" Margin="0,0,8,8" />
-                <Button Content="Left Motor Test" Click="OnTestRumbleLeftClick" Margin="0,0,8,8" />
-                <Button Content="Right Motor Test" Click="OnTestRumbleRightClick" Margin="0,0,8,8" />
-                <Button Content="Impulse Trigger Kick Test" Click="OnTestImpulseTriggersClick" Classes="accent" Margin="0,0,8,8" />
+                <Button Content="0x36 Crisp Tap (160Hz, 300ms)" Click="OnTestCrispTapClick" Classes="accent" Margin="0,0,8,8" />
+                <Button Content="0x36 Haptic Buzz (120Hz, 900ms)" Click="OnTestHapticBuzzClick" Margin="0,0,8,8" />
+                <Button Content="0x36 Deep Thump (55Hz, 700ms)" Click="OnTestDeepThumpClick" Margin="0,0,8,8" />
+                <Button Content="0x31 Classic Rumble Left" Click="OnTestRumbleLeftClick" Margin="0,0,8,8" />
+                <Button Content="0x31 Classic Rumble Right" Click="OnTestRumbleRightClick" Margin="0,0,8,8" />
+                <Button Content="Impulse Triggers (0x26 L2 + R2)" Click="OnTestImpulseTriggersClick" Classes="accent" Margin="0,0,8,8" />
               </WrapPanel>
+              <TextBlock x:Name="HapticDiagTxt" Classes="dim" FontFamily="Consolas" FontSize="11.5"
+                         Text="ViGEm Rumble In: L=0 R=0 (0 pkts) • Impulse Out: L2=0% R2=0%" />
             </StackPanel>
           </Border>
         </StackPanel>

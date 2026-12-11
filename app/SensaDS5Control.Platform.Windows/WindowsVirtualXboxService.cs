@@ -18,6 +18,7 @@ public sealed class WindowsVirtualXboxService : IVirtualXboxService
     private volatile bool _active;
 
     public bool IsActive => _active;
+    public bool IsPhysicalHidden => !string.IsNullOrWhiteSpace(_blockedInstanceId);
     public event Action<byte, byte>? RumbleChanged;
 
     public VirtualDriverStatus ProbeDrivers()

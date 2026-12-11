@@ -55,9 +55,11 @@ public interface IDirectDualSenseTransport : IDisposable
     bool GetFeatureReport(byte[] report);
 }
 
+public sealed record AudioHapticBlock(sbyte[] Pcm64, byte FallbackMotorL, byte FallbackMotorR, double PeakL, double PeakR);
+
 public interface IAudioHapticsService : IDisposable
 {
-    event Action<byte, byte, double, double>? HapticsUpdated;
+    event Action<AudioHapticBlock>? HapticBlockReady;
     void SetConfig(bool enabled, int gainPct);
     void Start();
     void Stop();
@@ -66,6 +68,7 @@ public interface IAudioHapticsService : IDisposable
 public interface IVirtualXboxService : IDisposable
 {
     bool IsActive { get; }
+    bool IsPhysicalHidden { get; }
     event Action<byte, byte>? RumbleChanged;
     VirtualDriverStatus ProbeDrivers();
     bool TryStart(string? physicalInstanceId, out string? errorMessage);
@@ -81,6 +84,7 @@ public interface IPlatformServices
     IAudioHapticsService CreateAudioHapticsService();
     (uint Pid, string ProcessName, string? ExePath)? GetForegroundProcessInfo();
     GameDetectionResult InspectGameSupport(uint pid, string processName, string? exePath, bool allowLiveModuleScan = true);
+    bool IsProcessAlive(uint pid);
     void MoveMouseRelative(int dx, int dy);
     void MouseLeftClick(bool down);
     void MouseRightClick(bool down);

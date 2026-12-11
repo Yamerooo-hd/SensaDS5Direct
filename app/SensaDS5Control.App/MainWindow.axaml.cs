@@ -26,6 +26,9 @@ public partial class MainWindow : Window
     private int _samePidScanCount;
     private long _lastSamePidScanMs;
     private GameDetectionResult? _lastGameDetection;
+    private uint _activeGamePid;
+    private GameDetectionResult? _activeGameResult;
+    private bool _triedExclusiveThisSession;
 
     private bool _circTesting;
     private readonly double[] _circMaxL = new double[16];
@@ -62,7 +65,7 @@ public partial class MainWindow : Window
         _xbox = _platform.CreateVirtualXboxService();
         _xbox.RumbleChanged += OnXboxRumbleChanged;
         _audioHaptics = _platform.CreateAudioHapticsService();
-        _audioHaptics.HapticsUpdated += OnAudioHapticsUpdated;
+        _audioHaptics.HapticBlockReady += OnAudioHapticBlockReady;
 
         InitializeComponent();
         PopulateStaticCombos();
@@ -211,8 +214,8 @@ public partial class MainWindow : Window
         AudioHapticsModeCombo.ItemsSource = new[]
         {
             "Off (Game Rumble & Triggers Only)",
-            "Games Only (Sub-Bass & Impact Kicks)",
-            "All Audio (Sub-Bass & Impact Kicks)"
+            "Games Only (0x36 HD Audio Haptics)",
+            "All PC Audio (0x36 HD Audio Haptics)"
         };
 
         GyroActivationCombo.ItemsSource = new[]
@@ -489,11 +492,16 @@ public partial class MainWindow : Window
                 return;
             }
 
+            bool wantExclusive = _wantXboxOutput && !_xbox.IsPhysicalHidden;
+            bool needExclusiveSwitch = wantExclusive && !_direct.IsExclusive && !_triedExclusiveThisSession;
+            if (wantExclusive && needExclusiveSwitch)
+                _triedExclusiveThisSession = true;
+
             if (!_direct.IsConnected ||
-                !string.Equals(_direct.ActiveDevicePath, directProbe.DevicePath, StringComparison.OrdinalIgnoreCase))
+                !string.Equals(_direct.ActiveDevicePath, directProbe.DevicePath, StringComparison.OrdinalIgnoreCase) ||
+                needExclusiveSwitch)
             {
-                bool exclusive = _wantXboxOutput && !_driverStatus.HidHideInstalled;
-                await Task.Run(() => _direct.Connect(_platform, directProbe, exclusive));
+                await Task.Run(() => _direct.Connect(_platform, directProbe, wantExclusive));
             }
         }
         catch { }
@@ -521,7 +529,14 @@ public partial class MainWindow : Window
             bool needsRescan = pidChanged ||
                 (_samePidScanCount < 3 && now - _lastSamePidScanMs >= (_samePidScanCount == 1 ? 1500 : 2500));
 
-            if (needsRescan)
+            bool activeGameExited = _activeGamePid != 0 && !_platform.IsProcessAlive(_activeGamePid);
+            if (activeGameExited)
+            {
+                _activeGamePid = 0;
+                _activeGameResult = null;
+            }
+
+            if (needsRescan || activeGameExited)
             {
                 if (pidChanged)
                 {
@@ -532,8 +547,25 @@ public partial class MainWindow : Window
                 _lastSamePidScanMs = now;
 
                 var det = await Task.Run(() => _platform.InspectGameSupport(pid, procName, exePath, allowLiveModuleScan: true));
-                _lastGameDetection = det;
-                _direct.SetAudioGameFocused(det.Classification != GameInputClassification.NotGame);
+                if (det.Classification != GameInputClassification.NotGame)
+                {
+                    _activeGamePid = pid;
+                    _activeGameResult = det;
+                    _lastGameDetection = det;
+                    _direct.SetAudioGameFocused(true);
+                }
+                else
+                {
+                    // Keep active game mode & ViGEm alive on Alt-Tab while game process is still running (stops USB plug/unplug chimes)
+                    bool stillRunning = _activeGamePid != 0 && _platform.IsProcessAlive(_activeGamePid);
+                    _lastGameDetection = stillRunning && _activeGameResult != null ? _activeGameResult : det;
+                    _direct.SetAudioGameFocused(false);
+                    if (!stillRunning)
+                    {
+                        _activeGamePid = 0;
+                        _activeGameResult = null;
+                    }
+                }
 
                 // Optional per-game profile auto-switch on focus
                 if (_settings.AutoSwitchProfiles && !_loadingUi && !string.Equals(procName, _lastForegroundProc, StringComparison.OrdinalIgnoreCase))
@@ -620,6 +652,7 @@ public partial class MainWindow : Window
         {
             await Task.Run(() => _xbox.Stop());
             _direct.SetGameRumble(0, 0);
+            _triedExclusiveThisSession = false;
         }
 
         await Dispatcher.UIThread.InvokeAsync(() =>
@@ -831,6 +864,11 @@ public partial class MainWindow : Window
                 SubStatusText.Text = $"{_direct.ActiveDeviceName ?? modeLabel} | {uiSample.BtRxHz} Hz";
 
                 DashControllerDiagram.UpdateTelemetry(uiSample, _settings.LedR, _settings.LedG, _settings.LedB, _settings.LedOverride);
+                if (_activeNavIndex == 4)
+                {
+                    string hhWarn = xboxLive && !_xbox.IsPhysicalHidden ? " • HidHide OFF (game may read physical DS5)" : "";
+                    HapticDiagTxt.Text = $"ViGEm Rumble In: L={_direct.LiveGameRumbleL} R={_direct.LiveGameRumbleR} ({_direct.XboxFeedbackCount} pkts) • Impulse Out: L2={_direct.LiveImpPctL}% R2={_direct.LiveImpPctR}%{hhWarn}";
+                }
                 if (_activeNavIndex == 3)
                 {
                     UpdateTesterPage(uiSample);
@@ -1082,10 +1120,10 @@ public partial class MainWindow : Window
         }
     }
 
-    private void OnAudioHapticsUpdated(byte leftMotor, byte rightMotor, double peakL, double peakR)
+    private void OnAudioHapticBlockReady(AudioHapticBlock blk)
     {
         if (_direct.IsConnected)
-            _direct.SetAudioSynthRumble(leftMotor, rightMotor);
+            _direct.SetAudioHapticBlock(blk);
 
         long now = Environment.TickCount64;
         if (_activeNavIndex == 4 && now - Volatile.Read(ref _lastAudioBarUiMs) >= 40)
@@ -1093,8 +1131,8 @@ public partial class MainWindow : Window
             Volatile.Write(ref _lastAudioBarUiMs, now);
             Dispatcher.UIThread.Post(() =>
             {
-                AudioHapticBarL.Value = peakL;
-                AudioHapticBarR.Value = peakR;
+                AudioHapticBarL.Value = blk.PeakL;
+                AudioHapticBarR.Value = blk.PeakR;
             }, DispatcherPriority.Background);
         }
     }
@@ -1357,9 +1395,9 @@ public partial class MainWindow : Window
         }
     }
 
-    private void OnTestQuickPulseClick(object? s, RoutedEventArgs e) => _direct.TriggerTestPulse(180, 180, 220);
-    private void OnTestMediumBuzzClick(object? s, RoutedEventArgs e) => _direct.TriggerTestPulse(140, 140, 650);
-    private void OnTestHeavyThumpClick(object? s, RoutedEventArgs e) => _direct.TriggerTestPulse(220, 220, 500);
+    private void OnTestCrispTapClick(object? s, RoutedEventArgs e) => _direct.TriggerHapticWaveTest(160, 125, 300);
+    private void OnTestHapticBuzzClick(object? s, RoutedEventArgs e) => _direct.TriggerHapticWaveTest(120, 120, 900);
+    private void OnTestDeepThumpClick(object? s, RoutedEventArgs e) => _direct.TriggerHapticWaveTest(55, 125, 700);
     private void OnTestRumbleLeftClick(object? s, RoutedEventArgs e) => _direct.TriggerTestPulse(0, 180, 400);
     private void OnTestRumbleRightClick(object? s, RoutedEventArgs e) => _direct.TriggerTestPulse(180, 0, 400);
     private void OnTestImpulseTriggersClick(object? s, RoutedEventArgs e)
@@ -1474,7 +1512,7 @@ public partial class MainWindow : Window
     {
         Program.RestoreRequested -= RestoreFromTray;
         _xbox.RumbleChanged -= OnXboxRumbleChanged;
-        _audioHaptics.HapticsUpdated -= OnAudioHapticsUpdated;
+        _audioHaptics.HapticBlockReady -= OnAudioHapticBlockReady;
         if (_trayIcon != null)
         {
             _trayIcon.IsVisible = false;

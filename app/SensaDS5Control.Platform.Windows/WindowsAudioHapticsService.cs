@@ -26,14 +26,15 @@ public sealed class WindowsAudioHapticsService : IAudioHapticsService
     private volatile int _gainPct = 100;
     private volatile bool _disposed;
 
-    public event Action<byte, byte, double, double>? HapticsUpdated;
+    private static readonly sbyte[] ZeroPcm64 = new sbyte[64];
+    public event Action<AudioHapticBlock>? HapticBlockReady;
 
     public void SetConfig(bool enabled, int gainPct)
     {
         _enabled = enabled;
         _gainPct = Math.Clamp(gainPct, 20, 250);
         if (!enabled)
-            HapticsUpdated?.Invoke(0, 0, 0.0, 0.0);
+            HapticBlockReady?.Invoke(new AudioHapticBlock(ZeroPcm64, 0, 0, 0.0, 0.0));
     }
 
     public void Start()
@@ -68,7 +69,7 @@ public sealed class WindowsAudioHapticsService : IAudioHapticsService
         try { cts?.Cancel(); } catch { }
         try { worker?.Join(600); } catch { }
         try { cts?.Dispose(); } catch { }
-        HapticsUpdated?.Invoke(0, 0, 0.0, 0.0);
+        HapticBlockReady?.Invoke(new AudioHapticBlock(ZeroPcm64, 0, 0, 0.0, 0.0));
     }
 
     private void CaptureLoop(CancellationToken ct)
@@ -169,7 +170,7 @@ public sealed class WindowsAudioHapticsService : IAudioHapticsService
                 {
                     if (!_enabled)
                     {
-                        HapticsUpdated?.Invoke(0, 0, 0.0, 0.0);
+                        HapticBlockReady?.Invoke(new AudioHapticBlock(ZeroPcm64, 0, 0, 0.0, 0.0));
                         break;
                     }
 
@@ -202,7 +203,7 @@ public sealed class WindowsAudioHapticsService : IAudioHapticsService
                         if (sl != lastSentL || sr != lastSentR)
                         {
                             lastSentL = sl; lastSentR = sr;
-                            HapticsUpdated?.Invoke(sl, sr, pl, pr);
+                            HapticBlockReady?.Invoke(new AudioHapticBlock(ZeroPcm64, sl, sr, pl, pr));
                         }
                         if (ct.WaitHandle.WaitOne(8)) break;
                         continue;
@@ -225,7 +226,7 @@ public sealed class WindowsAudioHapticsService : IAudioHapticsService
                                 if (scratch.Length < byteCount)
                                     scratch = new byte[byteCount];
                                 Marshal.Copy(pData, scratch, 0, byteCount);
-                                dsp.ProcessBuffer(scratch, (int)numFrames, channels, bitsPerSample, isFloat);
+                                dsp.ProcessBuffer(scratch, (int)numFrames, channels, bitsPerSample, isFloat, _gainPct);
                             }
                         }
                         finally
@@ -238,10 +239,11 @@ public sealed class WindowsAudioHapticsService : IAudioHapticsService
                     }
 
                     var (outL, outR, peakL, peakR) = dsp.ComputeOutput(_gainPct);
-                    if (outL != lastSentL || outR != lastSentR || outL > 0 || outR > 0)
+                    var pcm = dsp.TakePcmBlock();
+                    if (outL != lastSentL || outR != lastSentR || outL > 0 || outR > 0 || !ReferenceEquals(pcm, ZeroPcm64))
                     {
                         lastSentL = outL; lastSentR = outR;
-                        HapticsUpdated?.Invoke(outL, outR, peakL, peakR);
+                        HapticBlockReady?.Invoke(new AudioHapticBlock(pcm, outL, outR, peakL, peakR));
                     }
 
                     if (ct.WaitHandle.WaitOne(8)) break;
@@ -275,10 +277,21 @@ public sealed class WindowsAudioHapticsService : IAudioHapticsService
     {
         private readonly float _lpBassAlpha;
         private readonly float _lpPunchAlpha;
+        private readonly float _lpHaptic1kAlpha;
+        private readonly float _resampleStep;
         private float _dcPrevInL, _dcPrevOutL;
         private float _dcPrevInR, _dcPrevOutR;
         private float _lpBassL, _lpBassR;
         private float _lpPunchL, _lpPunchR;
+        private float _hpfL, _hpfR;
+        private float _hapticLpf1L, _hapticLpf2L;
+        private float _hapticLpf1R, _hapticLpf2R;
+        private float _resamplePhase;
+        private readonly float[] _buildingL = new float[32];
+        private readonly float[] _buildingR = new float[32];
+        private int _buildingIdx;
+        private readonly sbyte[] _readyPcm = new sbyte[64];
+        private bool _readyPcmValid;
         private float _envL, _envR;
         private float _slowEnvL, _slowEnvR;
         private float _refPeak = 0.28f;
@@ -289,6 +302,19 @@ public sealed class WindowsAudioHapticsService : IAudioHapticsService
             float sr = Math.Max(8000f, sampleRate);
             _lpBassAlpha = 1f - MathF.Exp(-2f * MathF.PI * 80f / sr);
             _lpPunchAlpha = 1f - MathF.Exp(-2f * MathF.PI * 260f / sr);
+            _lpHaptic1kAlpha = 1f - MathF.Exp(-2f * MathF.PI * 1000f / sr);
+            _resampleStep = 3000f / sr;
+        }
+
+        public sbyte[] TakePcmBlock()
+        {
+            if (!_readyPcmValid) return ZeroPcm64;
+            _readyPcmValid = false;
+            float peak = MathF.Max(_envL, _envR);
+            if (peak <= 0.022f) return ZeroPcm64;
+            var copy = new sbyte[64];
+            Buffer.BlockCopy(_readyPcm, 0, copy, 0, 64);
+            return copy;
         }
 
         public void TickSilence()
@@ -300,7 +326,7 @@ public sealed class WindowsAudioHapticsService : IAudioHapticsService
             _refPeak = MathF.Max(0.24f, _refPeak * 0.996f);
         }
 
-        public void ProcessBuffer(byte[] data, int frames, int channels, int bitsPerSample, bool isFloat)
+        public void ProcessBuffer(byte[] data, int frames, int channels, int bitsPerSample, bool isFloat, int gainPct)
         {
             if (frames <= 0 || channels <= 0) return;
 
@@ -355,6 +381,34 @@ public sealed class WindowsAudioHapticsService : IAudioHapticsService
                 float tR = MathF.Max(0f, midR - _slowEnvR * 1.35f);
                 if (tL > transL) transL = tL;
                 if (tR > transR) transR = tR;
+
+                // 2-stage 1000 Hz IIR low-pass -> 3 kHz VCA PCM waveform (matching DualSense 0x36 DSP)
+                _hapticLpf1L += _lpHaptic1kAlpha * (dcL - _hapticLpf1L);
+                _hapticLpf2L += _lpHaptic1kAlpha * (_hapticLpf1L - _hapticLpf2L);
+                _hapticLpf1R += _lpHaptic1kAlpha * (dcR - _hapticLpf1R);
+                _hapticLpf2R += _lpHaptic1kAlpha * (_hapticLpf1R - _hapticLpf2R);
+                _hpfL += 0.004f * (_hapticLpf2L - _hpfL);
+                _hpfR += 0.004f * (_hapticLpf2R - _hpfR);
+
+                _resamplePhase += _resampleStep;
+                if (_resamplePhase >= 1f)
+                {
+                    _resamplePhase -= 1f;
+                    _buildingL[_buildingIdx] = _hapticLpf2L - _hpfL;
+                    _buildingR[_buildingIdx] = _hapticLpf2R - _hpfR;
+                    _buildingIdx++;
+                    if (_buildingIdx >= 32)
+                    {
+                        float gain = gainPct / 100f;
+                        for (int k = 0; k < 32; k++)
+                        {
+                            _readyPcm[k * 2] = (sbyte)Math.Clamp((int)MathF.Round(MathF.Tanh(_buildingL[k] * gain * 1.4f) * 127f), -127, 127);
+                            _readyPcm[k * 2 + 1] = (sbyte)Math.Clamp((int)MathF.Round(MathF.Tanh(_buildingR[k] * gain * 1.4f) * 127f), -127, 127);
+                        }
+                        _readyPcmValid = true;
+                        _buildingIdx = 0;
+                    }
+                }
             }
 
             float rmsL = MathF.Sqrt((float)(sumSqL / frames));
