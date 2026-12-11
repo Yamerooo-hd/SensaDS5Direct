@@ -64,6 +64,8 @@ public sealed class WindowsVirtualXboxService : IVirtualXboxService
         {
             if (_active && _xbox != null)
             {
+                if (!string.IsNullOrWhiteSpace(physicalInstanceId) && !IsPhysicalHidden)
+                    ApplyHidHideRuleLocked(physicalInstanceId);
                 errorMessage = null;
                 return true;
             }
@@ -92,6 +94,16 @@ public sealed class WindowsVirtualXboxService : IVirtualXboxService
                     : ex.Message;
                 return false;
             }
+        }
+    }
+
+    public void RefreshPhysicalDeviceHide(string? physicalInstanceId)
+    {
+        lock (_lock)
+        {
+            if (!_active || string.IsNullOrWhiteSpace(physicalInstanceId)) return;
+            if (!string.Equals(_blockedInstanceId, physicalInstanceId, StringComparison.OrdinalIgnoreCase))
+                ApplyHidHideRuleLocked(physicalInstanceId);
         }
     }
 
@@ -231,6 +243,8 @@ public sealed class WindowsVirtualXboxService : IVirtualXboxService
         {
             if (_hidHide.BlockedInstanceIds.Contains(_blockedInstanceId, StringComparer.OrdinalIgnoreCase))
                 _hidHide.RemoveBlockedInstanceId(_blockedInstanceId);
+            if (_hidHide.BlockedInstanceIds.Count == 0)
+                _hidHide.IsActive = false;
         }
         catch { }
         finally

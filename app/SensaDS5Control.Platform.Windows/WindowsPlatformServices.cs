@@ -249,7 +249,22 @@ public sealed class WindowsPlatformServices : IPlatformServices
         try
         {
             using var key = Registry.CurrentUser.OpenSubKey(RunKeyPath, writable: false);
-            return key?.GetValue(RunValueName) is string s && !string.IsNullOrWhiteSpace(s);
+            if (key?.GetValue(RunValueName) is string s && !string.IsNullOrWhiteSpace(s))
+                return true;
+        }
+        catch { }
+
+        try
+        {
+            using var p = Process.Start(new ProcessStartInfo("schtasks.exe", "/Query /TN \"SensaDS5Direct\"")
+            {
+                CreateNoWindow = true,
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            });
+            p?.WaitForExit(1500);
+            return p?.ExitCode == 0;
         }
         catch { return false; }
     }
@@ -307,18 +322,39 @@ public sealed class WindowsPlatformServices : IPlatformServices
         try
         {
             using var key = Registry.CurrentUser.OpenSubKey(RunKeyPath, writable: true);
-            if (key == null) return;
+            key?.DeleteValue(RunValueName, throwOnMissingValue: false);
+        }
+        catch { }
+
+        try
+        {
             if (enabled)
             {
                 var exe = Environment.ProcessPath;
                 if (!string.IsNullOrEmpty(exe) && exe.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
                 {
-                    key.SetValue(RunValueName, startMinimized ? $"\"{exe}\" --minimized" : $"\"{exe}\"");
+                    string cmd = startMinimized ? $"\\\"{exe}\\\" --minimized" : $"\\\"{exe}\\\"";
+                    using var p = Process.Start(new ProcessStartInfo("schtasks.exe",
+                        $"/Create /F /TN \"SensaDS5Direct\" /SC ONLOGON /RL HIGHEST /TR \"{cmd}\"")
+                    {
+                        CreateNoWindow = true,
+                        UseShellExecute = false,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true
+                    });
+                    p?.WaitForExit(3000);
                 }
             }
             else
             {
-                key.DeleteValue(RunValueName, throwOnMissingValue: false);
+                using var p = Process.Start(new ProcessStartInfo("schtasks.exe", "/Delete /F /TN \"SensaDS5Direct\"")
+                {
+                    CreateNoWindow = true,
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true
+                });
+                p?.WaitForExit(2000);
             }
         }
         catch { }
