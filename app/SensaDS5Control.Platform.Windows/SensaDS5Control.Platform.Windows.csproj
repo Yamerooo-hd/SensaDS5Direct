@@ -7,4 +7,8 @@
   <ItemGroup>
     <ProjectReference Include="..\SensaDS5Control.Core\SensaDS5Control.Core.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Nefarius.ViGEm.Client" Version="1.21.256" />
+    <PackageReference Include="Nefarius.Drivers.HidHide" Version="3.5.1" />
+  </ItemGroup>
 </Project>

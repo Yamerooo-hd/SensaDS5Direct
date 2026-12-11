@@ -13,13 +13,19 @@ public partial class MainWindow : Window
 {
     private readonly IPlatformServices _platform = new WindowsPlatformServices();
     private readonly DirectDualSenseClient _direct = new();
+    private readonly IVirtualXboxService _xbox;
     private readonly MouseMapper _mouse = new();
     private readonly AppSettings _settings;
     private readonly DispatcherTimer _hotplugTimer;
+    private readonly DispatcherTimer _gameWatchTimer;
 
     private TrayIcon? _trayIcon;
-    private readonly DispatcherTimer _profileTimer = new() { Interval = TimeSpan.FromMilliseconds(1500) };
     private string? _lastForegroundProc;
+    private uint _lastObservedPid;
+    private int _samePidScanCount;
+    private long _lastSamePidScanMs;
+    private GameDetectionResult? _lastGameDetection;
+
     private bool _circTesting;
     private readonly double[] _circMaxL = new double[16];
     private readonly double[] _circMaxR = new double[16];
@@ -31,10 +37,14 @@ public partial class MainWindow : Window
     private int _uiTelemetryPending;
     private long _lastUiTelemetryMs;
     private int _hotplugBusy;
+    private int _gameWatchBusy;
     private bool _wasMicBtn;
     private volatile bool _syncMicButton = true;
     private bool _loadingUi = true;
     private int _activeNavIndex;
+    private volatile bool _wantXboxOutput;
+    private volatile XboxStickTuning _stickTuning = new(4, 0, 0, 0);
+    private VirtualDriverStatus _driverStatus = new(false, false, false, null);
 
     private static readonly IBrush DotGreen = new SolidColorBrush(Color.Parse("#22C55E"));
     private static readonly IBrush DotGray = new SolidColorBrush(Color.Parse("#64748B"));
@@ -47,11 +57,13 @@ public partial class MainWindow : Window
     {
         _settings = settings;
         _startMinimized = startMinimized;
+        _xbox = _platform.CreateVirtualXboxService();
+        _xbox.RumbleChanged += OnXboxRumbleChanged;
+
         InitializeComponent();
         PopulateStaticCombos();
         ApplySettingsToUi();
-        _profileTimer.Tick += (_, _) => CheckForegroundProfileAutoSwitch();
-        _profileTimer.Start();
+        _ = RefreshDriverStatusAsync();
         _ = CheckLatestAppReleaseAsync();
         _loadingUi = false;
 
@@ -70,11 +82,17 @@ public partial class MainWindow : Window
         _hotplugTimer.Tick += (_, _) => _ = PollDirectControllersAsync();
         _hotplugTimer.Start();
 
+        _gameWatchTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(250) };
+        _gameWatchTimer.Tick += (_, _) => _ = PollForegroundGameAsync();
+        _gameWatchTimer.Start();
+
         _direct.ConnectionChanged += OnDirectConnectionChanged;
         _direct.TelemetryReceived += OnTelemetryReceived;
 
         UpdateMicButtonText();
+        UpdateOutputModeUi();
         _ = PollDirectControllersAsync();
+        _ = ApplyEffectiveOutputModeAsync();
     }
 
     private static string GetLocalVersionString()
@@ -94,6 +112,19 @@ public partial class MainWindow : Window
         menu.Items.Add(openItem);
         menu.Items.Add(new NativeMenuItemSeparator());
 
+        var modeDs5Item = new NativeMenuItem("Force DualSense Mode");
+        modeDs5Item.Click += (_, _) => Dispatcher.UIThread.Post(() => SetGlobalOutputMode(1));
+        menu.Items.Add(modeDs5Item);
+
+        var modeXboxItem = new NativeMenuItem("Force Xbox 360 Mode");
+        modeXboxItem.Click += (_, _) => Dispatcher.UIThread.Post(() => SetGlobalOutputMode(2));
+        menu.Items.Add(modeXboxItem);
+
+        var modeAutoItem = new NativeMenuItem("Auto-Switch per Game");
+        modeAutoItem.Click += (_, _) => Dispatcher.UIThread.Post(() => SetGlobalOutputMode(0));
+        menu.Items.Add(modeAutoItem);
+        menu.Items.Add(new NativeMenuItemSeparator());
+
         var exitItem = new NativeMenuItem("Quit SensaDS5Direct");
         exitItem.Click += (_, _) => Dispatcher.UIThread.Post(() =>
         {
@@ -105,7 +136,7 @@ public partial class MainWindow : Window
         _trayIcon = new TrayIcon
         {
             Icon = Icon,
-            ToolTipText = "SensaDS5Direct — DualSense USB & Bluetooth",
+            ToolTipText = "SensaDS5Direct — DualSense + Virtual Xbox",
             Menu = menu,
             IsVisible = true
         };
@@ -166,17 +197,42 @@ public partial class MainWindow : Window
         LeftTrigCombo.ItemsSource = triggerPresets;
         RightTrigCombo.ItemsSource = triggerPresets;
 
+        ImpulseModeCombo.ItemsSource = new[]
+        {
+            "Off (Normal Triggers)",
+            "Always (On Any Rumble)",
+            "Only While Trigger Pulled"
+        };
+
         GyroActivationCombo.ItemsSource = new[]
         {
             "Hold L2 to Aim",
             "Hold L1 to Aim",
             "Always Active",
         };
+        StickCurveCombo.ItemsSource = new[]
+        {
+            "Linear (Standard 1:1)",
+            "Precision (Fine Center)",
+            "Aggressive (Fast Ramp)",
+        };
         ConnectionModeCombo.ItemsSource = new[]
         {
             "Auto (USB / BT)",
             "USB Wired Only",
             "PC Bluetooth Only",
+        };
+        SidebarOutputModeCombo.ItemsSource = new[]
+        {
+            "Output: Auto (Per Game)",
+            "Output: DualSense",
+            "Output: Xbox 360",
+        };
+        ProfileOutputModeCombo.ItemsSource = new[]
+        {
+            "Output Override: Auto (Detect)",
+            "Output Override: Force DualSense",
+            "Output Override: Force Xbox 360",
         };
         RefreshProfileCombo();
         SidebarThemeCombo.ItemsSource = ThemeManager.Presets.Select(t => t.DisplayName).ToArray();
@@ -188,6 +244,17 @@ public partial class MainWindow : Window
             .FindIndex(t => string.Equals(t.Id, _settings.ThemeId, StringComparison.OrdinalIgnoreCase));
         SidebarThemeCombo.SelectedIndex = themeIdx >= 0 ? themeIdx : 0;
         ConnectionModeCombo.SelectedIndex = Math.Clamp(_settings.ConnectionMode, 0, 2);
+        SidebarOutputModeCombo.SelectedIndex = Math.Clamp(_settings.OutputMode, 0, 2);
+
+        StickDeadzoneSlider.Value = Math.Clamp(_settings.StickDeadzonePct, 0, 25);
+        StickDeadzoneLabel.Text = $"{Math.Clamp(_settings.StickDeadzonePct, 0, 25)}%";
+        StickCurveCombo.SelectedIndex = Math.Clamp(_settings.StickCurve, 0, 2);
+        UpdateStickCurveDescription(_settings.StickCurve);
+        StickOuterDzSlider.Value = Math.Clamp(_settings.StickOuterDzPct, 0, 15);
+        StickOuterDzLabel.Text = $"{Math.Clamp(_settings.StickOuterDzPct, 0, 15)}%";
+        StickAntiDzSlider.Value = Math.Clamp(_settings.StickAntiDzPct, 0, 20);
+        StickAntiDzLabel.Text = $"{Math.Clamp(_settings.StickAntiDzPct, 0, 20)}%";
+        RefreshStickTuningSnapshot();
 
         TouchMouseChk.IsChecked = _settings.TouchpadMouse;
         QuickTouchMouseBtn.IsChecked = _settings.TouchpadMouse;
@@ -212,6 +279,11 @@ public partial class MainWindow : Window
         SpeakerVolLabel.Text = $"{_settings.SpeakerVolumePct}%";
         SpeakerGainSlider.Value = _settings.SpeakerGain;
         SpeakerGainLabel.Text = $"{_settings.SpeakerGain} / 7";
+
+        ImpulseModeCombo.SelectedIndex = Math.Clamp(_settings.ImpulseTriggerMode, 0, 2);
+        ImpulseStrengthSlider.Value = Math.Clamp(_settings.ImpulseTriggerStrengthPct, 0, 100);
+        ImpulseStrengthLabel.Text = $"{Math.Clamp(_settings.ImpulseTriggerStrengthPct, 0, 100)}%";
+        _direct.SetImpulseConfig(_settings.ImpulseTriggerMode, _settings.ImpulseTriggerStrengthPct);
 
         LeftTrigCombo.SelectedIndex = (int)_settings.LeftTriggerKind;
         LStartSlider.Value = _settings.LeftStart;
@@ -242,6 +314,29 @@ public partial class MainWindow : Window
         _mouse.TouchpadSensitivity = _settings.TouchpadSens;
         _mouse.GyroMouseEnabled = _settings.GyroMouse;
         _mouse.GyroSensitivity = _settings.GyroSens;
+    }
+
+    private async Task RefreshDriverStatusAsync()
+    {
+        var st = await Task.Run(() => _xbox.ProbeDrivers());
+        _driverStatus = st;
+        await Dispatcher.UIThread.InvokeAsync(() =>
+        {
+            string vig = st.ViGEmInstalled ? "ViGEmBus: Ready" : "ViGEmBus: Not Installed";
+            string hh = st.HidHideInstalled
+                ? (st.IsAdministrator ? "HidHide: Active (Admin)" : "HidHide: Installed (Admin needed to toggle)")
+                : "HidHide: Optional";
+            DriverStatusTxt.Text = $"{vig}\n{hh}";
+        });
+    }
+
+    private void RefreshStickTuningSnapshot()
+    {
+        _stickTuning = new XboxStickTuning(
+            _settings.StickDeadzonePct,
+            _settings.StickCurve,
+            _settings.StickOuterDzPct,
+            _settings.StickAntiDzPct);
     }
 
     private void OnThemeComboChanged(object? sender, SelectionChangedEventArgs e)
@@ -295,6 +390,55 @@ public partial class MainWindow : Window
         _ = PollDirectControllersAsync();
     }
 
+    private void OnOutputModeComboChanged(object? sender, SelectionChangedEventArgs e)
+    {
+        if (_loadingUi) return;
+        SetGlobalOutputMode(Math.Clamp(SidebarOutputModeCombo.SelectedIndex, 0, 2));
+    }
+
+    private void OnOutputModeBtnClick(object? sender, RoutedEventArgs e)
+    {
+        if (sender is Button btn && btn.Tag is string s && int.TryParse(s, out int mode))
+            SetGlobalOutputMode(mode);
+    }
+
+    private void SetGlobalOutputMode(int mode)
+    {
+        mode = Math.Clamp(mode, 0, 2);
+        _settings.OutputMode = mode;
+        _settings.Save();
+        UpdateOutputModeUi();
+        _ = ApplyEffectiveOutputModeAsync();
+    }
+
+    private void OnToggleBothPriorityClick(object? sender, RoutedEventArgs e)
+    {
+        _settings.PreferDualSenseWhenBoth = !_settings.PreferDualSenseWhenBoth;
+        _settings.Save();
+        UpdateOutputModeUi();
+        _ = ApplyEffectiveOutputModeAsync();
+    }
+
+    private void UpdateOutputModeUi()
+    {
+        bool prev = _loadingUi;
+        _loadingUi = true;
+        int mode = Math.Clamp(_settings.OutputMode, 0, 2);
+        SidebarOutputModeCombo.SelectedIndex = mode;
+
+        BtnOutAuto.Classes.Remove("accent");
+        BtnOutDs5.Classes.Remove("accent");
+        BtnOutXbox.Classes.Remove("accent");
+        if (mode == 0) BtnOutAuto.Classes.Add("accent");
+        else if (mode == 1) BtnOutDs5.Classes.Add("accent");
+        else BtnOutXbox.Classes.Add("accent");
+
+        string prioShort = _settings.PreferDualSenseWhenBoth ? "DualSense" : "Xbox 360";
+        SidebarPriorityBtn.Content = $"Both Supported: {prioShort}";
+        BtnPriorityToggle.Content = $"If Game Supports Both: Prefer {prioShort}";
+        _loadingUi = prev;
+    }
+
     private void OnOpenBluetoothSettingsClick(object? sender, RoutedEventArgs e) => _platform.OpenBluetoothSettings();
     private void OnOpenSoundSettingsClick(object? sender, RoutedEventArgs e) => _platform.OpenSoundSettings();
 
@@ -329,7 +473,8 @@ public partial class MainWindow : Window
             if (!_direct.IsConnected ||
                 !string.Equals(_direct.ActiveDevicePath, directProbe.DevicePath, StringComparison.OrdinalIgnoreCase))
             {
-                await Task.Run(() => _direct.Connect(_platform, directProbe));
+                bool exclusive = _wantXboxOutput && !_driverStatus.HidHideInstalled;
+                await Task.Run(() => _direct.Connect(_platform, directProbe, exclusive));
             }
         }
         catch { }
@@ -337,6 +482,155 @@ public partial class MainWindow : Window
         {
             Interlocked.Exchange(ref _hotplugBusy, 0);
         }
+    }
+
+    private async Task PollForegroundGameAsync()
+    {
+        if (Interlocked.CompareExchange(ref _gameWatchBusy, 1, 0) != 0)
+            return;
+
+        try
+        {
+            var fg = await Task.Run(() => _platform.GetForegroundProcessInfo());
+            if (fg == null) return;
+
+            var (pid, procName, exePath) = fg.Value;
+            long now = Environment.TickCount64;
+            bool pidChanged = pid != _lastObservedPid;
+
+            // Inspect immediately when a window/game focuses, and re-check live modules at ~1.5s & ~4s for late LoadLibrary DLLs
+            bool needsRescan = pidChanged ||
+                (_samePidScanCount < 3 && now - _lastSamePidScanMs >= (_samePidScanCount == 1 ? 1500 : 2500));
+
+            if (needsRescan)
+            {
+                if (pidChanged)
+                {
+                    _lastObservedPid = pid;
+                    _samePidScanCount = 0;
+                }
+                _samePidScanCount++;
+                _lastSamePidScanMs = now;
+
+                var det = await Task.Run(() => _platform.InspectGameSupport(pid, procName, exePath, allowLiveModuleScan: true));
+                _lastGameDetection = det;
+
+                // Optional per-game profile auto-switch on focus
+                if (_settings.AutoSwitchProfiles && !_loadingUi && !string.Equals(procName, _lastForegroundProc, StringComparison.OrdinalIgnoreCase))
+                {
+                    _lastForegroundProc = procName;
+                    _settings.Profiles ??= [];
+                    var match = _settings.Profiles.FirstOrDefault(p =>
+                        !string.IsNullOrWhiteSpace(p.ExeName) &&
+                        string.Equals(p.ExeName.Trim().Replace(".exe", "", StringComparison.OrdinalIgnoreCase), procName, StringComparison.OrdinalIgnoreCase));
+
+                    if (match != null && !string.Equals(_settings.ActiveProfileName, match.Name, StringComparison.OrdinalIgnoreCase))
+                    {
+                        await Dispatcher.UIThread.InvokeAsync(() =>
+                        {
+                            ApplySelectedProfile(match);
+                            RefreshProfileCombo();
+                        });
+                    }
+                }
+
+                await ApplyEffectiveOutputModeAsync();
+            }
+        }
+        catch { }
+        finally
+        {
+            Interlocked.Exchange(ref _gameWatchBusy, 0);
+        }
+    }
+
+    private (bool WantXbox, string Reason) ResolveDesiredOutputMode()
+    {
+        int globalMode = Math.Clamp(_settings.OutputMode, 0, 2);
+        if (globalMode == 1) return (false, "Manual: DualSense (Native)");
+        if (globalMode == 2) return (true, "Manual: Virtual Xbox 360");
+
+        var det = _lastGameDetection;
+        if (det == null || det.Classification == GameInputClassification.NotGame)
+            return (false, "Desktop / Non-Game → DualSense");
+
+        // Manual per-game profile override always takes priority in Auto mode
+        var matchProf = (_settings.Profiles ?? []).FirstOrDefault(p =>
+            !string.IsNullOrWhiteSpace(p.ExeName) &&
+            string.Equals(p.ExeName.Trim().Replace(".exe", "", StringComparison.OrdinalIgnoreCase), det.ProcessName, StringComparison.OrdinalIgnoreCase));
+        if (matchProf != null && matchProf.PreferredOutputMode is 1 or 2)
+        {
+            bool x = matchProf.PreferredOutputMode == 2;
+            return (x, $"Profile '{matchProf.Name}' → {(x ? "Xbox 360" : "DualSense")}");
+        }
+
+        return det.Classification switch
+        {
+            GameInputClassification.XboxOnly => (true, $"{det.ProcessName} ({det.Summary}) → Xbox 360"),
+            GameInputClassification.DualSenseOnly => (false, $"{det.ProcessName} ({det.Summary}) → DualSense"),
+            GameInputClassification.BothSupported => (
+                !_settings.PreferDualSenseWhenBoth,
+                $"{det.ProcessName} ({det.Summary}, Both) → {(_settings.PreferDualSenseWhenBoth ? "DualSense" : "Xbox 360")}"),
+            _ => (!_settings.PreferDualSenseWhenBoth, $"{det.ProcessName} ({det.Summary}) → {(_settings.PreferDualSenseWhenBoth ? "DualSense" : "Xbox 360")}")
+        };
+    }
+
+    private async Task ApplyEffectiveOutputModeAsync()
+    {
+        var (wantXbox, reason) = ResolveDesiredOutputMode();
+        _wantXboxOutput = wantXbox;
+
+        string? startErr = null;
+        bool activeXbox = false;
+
+        if (wantXbox)
+        {
+            if (!_xbox.IsActive)
+            {
+                activeXbox = await Task.Run(() => _xbox.TryStart(_direct.ActiveInstanceId, out startErr));
+                if (!activeXbox)
+                    _direct.SetGameRumble(0, 0);
+            }
+            else
+            {
+                activeXbox = true;
+            }
+        }
+        else if (_xbox.IsActive)
+        {
+            await Task.Run(() => _xbox.Stop());
+            _direct.SetGameRumble(0, 0);
+        }
+
+        await Dispatcher.UIThread.InvokeAsync(() =>
+        {
+            DashControllerDiagram.SetXboxMode(activeXbox);
+            TesterControllerDiagram.SetXboxMode(activeXbox);
+            TesterL2Label.Text = activeXbox ? "LT" : "L2";
+            TesterR2Label.Text = activeXbox ? "RT" : "R2";
+
+            if (!string.IsNullOrWhiteSpace(startErr))
+            {
+                GameDetectSummaryTxt.Text = $"{reason} — {startErr}";
+                AppliedStatusBadgeTxt.Text = startErr;
+                HeroModePill.Text = "DualSense (ViGEm Missing)";
+            }
+            else
+            {
+                GameDetectSummaryTxt.Text = reason;
+                string prefix = _direct.IsConnected
+                    ? (_direct.IsBluetooth ? "BT" : "USB")
+                    : "Direct";
+                HeroModePill.Text = activeXbox ? $"Xbox 360 ({prefix})" : $"DualSense ({prefix})";
+                TesterLayoutBadge.Text = activeXbox ? $"Xbox 360 • {prefix}" : $"DualSense • {prefix}";
+            }
+        });
+    }
+
+    private void OnXboxRumbleChanged(byte largeMotor, byte smallMotor)
+    {
+        if (!_xbox.IsActive) return;
+        _direct.SetGameRumble(largeMotor, smallMotor);
     }
 
     private async void OnConnectClick(object? sender, RoutedEventArgs e)
@@ -350,8 +644,12 @@ public partial class MainWindow : Window
         int connMode = Math.Clamp(_settings.ConnectionMode, 0, 2);
         StatusText.Text = "Searching Controller...";
         var directProbe = await Task.Run(() => PickDirectController(connMode));
-        if (directProbe != null && await Task.Run(() => _direct.Connect(_platform, directProbe)))
-            return;
+        if (directProbe != null)
+        {
+            bool exclusive = _wantXboxOutput && !_driverStatus.HidHideInstalled;
+            if (await Task.Run(() => _direct.Connect(_platform, directProbe, exclusive)))
+                return;
+        }
 
         StatusText.Text = "No Controller Found";
         SubStatusText.Text = connMode switch
@@ -376,6 +674,7 @@ public partial class MainWindow : Window
         _direct.SetSpeakerVolume(_settings.SpeakerVolumePct);
         _direct.SetSpeakerGain(_settings.SpeakerGain);
         _direct.SetMicLed(_settings.MicLedMode);
+        _direct.SetImpulseConfig(_settings.ImpulseTriggerMode, _settings.ImpulseTriggerStrengthPct);
         if (_settings.LedOverride) _direct.SetLed(_settings.LedR, _settings.LedG, _settings.LedB);
         else _direct.SetLedAuto();
         _direct.SetTrigger("l", _settings.LeftTriggerKind, _settings.LeftStart, _settings.LeftEnd, _settings.LeftForce, _settings.LeftFreq);
@@ -394,14 +693,15 @@ public partial class MainWindow : Window
                 StatusText.Text = $"Connected ({modeLabel})";
                 SubStatusText.Text = deviceOrReason ?? modeLabel;
                 PortBadgeTxt.Text = modeLabel;
-                HeroModePill.Text = modeLabel;
-                TesterLayoutBadge.Text = $"Direct • {modeLabel}";
                 AppliedStatusBadgeTxt.Text = $"Active Link: {deviceOrReason ?? modeLabel} — settings apply immediately.";
                 PushSavedProfileToDirect();
+                _ = ApplyEffectiveOutputModeAsync();
             }
             else
             {
                 _mouse.ReleaseAllButtons(_platform);
+                _direct.SetGameRumble(0, 0);
+                _xbox.Stop();
                 SetConnectButton(connected: false);
                 StatusDot.Fill = DotGray;
                 StatusText.Text = "Disconnected";
@@ -439,6 +739,10 @@ public partial class MainWindow : Window
         else
             _mouse.ReleaseAllButtons(_platform);
 
+        bool xboxLive = _xbox.IsActive;
+        if (xboxLive)
+            _xbox.Submit(s, _stickTuning);
+
         bool micPressedEdge = s.BtControllerReady && _syncMicButton && s.MicMuteBtn && !_wasMicBtn;
         _wasMicBtn = s.BtControllerReady && s.MicMuteBtn;
 
@@ -455,6 +759,8 @@ public partial class MainWindow : Window
         {
             Interlocked.Exchange(ref _uiTelemetryPending, 1);
         }
+
+        var uiSample = xboxLive ? s with { UsbMode = 1 } : s;
 
         Dispatcher.UIThread.Post(() =>
         {
@@ -474,34 +780,35 @@ public partial class MainWindow : Window
                 }
 
                 string modeLabel = _direct.IsBluetooth ? "PC Bluetooth" : "USB Wired";
-                string chgTag = s.ChargingState != 0 ? " ⚡" : "";
-                bool lowBat = s.FullMode0x31 && s.ChargingState == 0 && s.BatteryPct <= 10;
+                string outLabel = xboxLive ? "Virtual Xbox 360" : "DualSense HID";
+                string chgTag = uiSample.ChargingState != 0 ? " ⚡" : "";
+                bool lowBat = uiSample.FullMode0x31 && uiSample.ChargingState == 0 && uiSample.BatteryPct <= 10;
 
                 StatusDot.Fill = DotGreen;
-                StatusText.Text = $"Connected ({modeLabel})";
+                StatusText.Text = xboxLive ? $"Xbox 360 ({modeLabel})" : $"DualSense ({modeLabel})";
                 PortBadgeTxt.Text = modeLabel;
-                BatteryBadgeTxt.Text = s.FullMode0x31 ? (lowBat ? $"Bat: {s.BatteryPct}% LOW!" : $"Bat: {s.BatteryPct}%{chgTag}") : "Short 0x01";
+                BatteryBadgeTxt.Text = uiSample.FullMode0x31 ? (lowBat ? $"Bat: {uiSample.BatteryPct}% LOW!" : $"Bat: {uiSample.BatteryPct}%{chgTag}") : "Short 0x01";
                 BatteryBadgeTxt.Foreground = lowBat ? BatLowBrush : BatNormalBrush;
                 if (_trayIcon != null)
                 {
-                    _trayIcon.ToolTipText = s.FullMode0x31
-                        ? $"SensaDS5Direct — {modeLabel} • Bat {s.BatteryPct}%{(lowBat ? " (LOW!)" : chgTag)}"
-                        : $"SensaDS5Direct — {modeLabel} • Short Mode";
+                    _trayIcon.ToolTipText = uiSample.FullMode0x31
+                        ? $"SensaDS5Direct — {outLabel} ({modeLabel}) • Bat {uiSample.BatteryPct}%{(lowBat ? " (LOW!)" : chgTag)}"
+                        : $"SensaDS5Direct — {outLabel} ({modeLabel}) • Short Mode";
                 }
-                DashLinkInfo.Text = $"Link: {modeLabel} ({s.BtRxHz} Hz)";
-                DashBatteryInfo.Text = s.FullMode0x31
-                    ? $"Battery: {s.BatteryPct}%{chgTag} (charging={s.ChargingState})"
+                DashLinkInfo.Text = $"Link: {modeLabel} → {outLabel} ({uiSample.BtRxHz} Hz)";
+                DashBatteryInfo.Text = uiSample.FullMode0x31
+                    ? $"Battery: {uiSample.BatteryPct}%{chgTag} (charging={uiSample.ChargingState})"
                     : "Battery: (waiting for 0x31 full mode)";
-                DashReportMode.Text = s.FullMode0x31
+                DashReportMode.Text = uiSample.FullMode0x31
                     ? "Input Mode: Full 0x31 HID (Gyro + Touchpad active)"
                     : "Input Mode: Short 0x01 (Unlocking 0x31...)";
-                SubStatusText.Text = $"{_direct.ActiveDeviceName ?? modeLabel} | {s.BtRxHz} Hz";
+                SubStatusText.Text = $"{_direct.ActiveDeviceName ?? modeLabel} | {uiSample.BtRxHz} Hz";
 
-                DashControllerDiagram.UpdateTelemetry(s, _settings.LedR, _settings.LedG, _settings.LedB, _settings.LedOverride);
+                DashControllerDiagram.UpdateTelemetry(uiSample, _settings.LedR, _settings.LedG, _settings.LedB, _settings.LedOverride);
                 if (_activeNavIndex == 3)
                 {
-                    UpdateTesterPage(s);
-                    TesterRateTxt.Text = $"Link Rate: {modeLabel} {s.BtRxHz} Hz";
+                    UpdateTesterPage(uiSample);
+                    TesterRateTxt.Text = $"Link Rate: {modeLabel} {uiSample.BtRxHz} Hz";
                 }
             }
             finally
@@ -526,19 +833,20 @@ public partial class MainWindow : Window
         L2Bar.Value = s.L2;
         R2Bar.Value = s.R2;
 
+        bool xbox = s.UsbMode == 1;
         var pressed = new List<string>(14);
-        if (s.Cross) pressed.Add("Cross");
-        if (s.Circle) pressed.Add("Circle");
-        if (s.Square) pressed.Add("Square");
-        if (s.Triangle) pressed.Add("Triangle");
-        if (s.L1) pressed.Add("L1");
-        if (s.R1) pressed.Add("R1");
-        if (s.L3) pressed.Add("L3");
-        if (s.R3) pressed.Add("R3");
-        if (s.Create) pressed.Add("Create");
-        if (s.Options) pressed.Add("Options");
-        if (s.Ps) pressed.Add("PS");
-        if (s.TouchpadClick) pressed.Add("TP-Click");
+        if (s.Cross) pressed.Add(xbox ? "A" : "Cross");
+        if (s.Circle) pressed.Add(xbox ? "B" : "Circle");
+        if (s.Square) pressed.Add(xbox ? "X" : "Square");
+        if (s.Triangle) pressed.Add(xbox ? "Y" : "Triangle");
+        if (s.L1) pressed.Add(xbox ? "LB" : "L1");
+        if (s.R1) pressed.Add(xbox ? "RB" : "R1");
+        if (s.L3) pressed.Add(xbox ? "LS" : "L3");
+        if (s.R3) pressed.Add(xbox ? "RS" : "R3");
+        if (s.Create) pressed.Add(xbox ? "Back" : "Create");
+        if (s.Options) pressed.Add(xbox ? "Start" : "Options");
+        if (s.Ps) pressed.Add(xbox ? "Guide" : "PS");
+        if (s.TouchpadClick && !xbox) pressed.Add("TP-Click");
         if (s.MicMuteBtn) pressed.Add("Mic");
         if (s.DPad != 8) pressed.Add($"DPad({s.DPad})");
 
@@ -602,6 +910,66 @@ public partial class MainWindow : Window
         _settings.Save();
     }
 
+    private void OnDeadzoneChanged(object? sender, RangeBaseValueChangedEventArgs e)
+    {
+        if (_loadingUi) return;
+        int pct = Math.Clamp((int)Math.Round(StickDeadzoneSlider.Value), 0, 25);
+        StickDeadzoneLabel.Text = $"{pct}%";
+        _settings.StickDeadzonePct = pct;
+        _settings.Save();
+        RefreshStickTuningSnapshot();
+    }
+
+    private void OnResetStickDefaultsClick(object? sender, RoutedEventArgs e)
+    {
+        _loadingUi = true;
+        StickDeadzoneSlider.Value = 4;
+        StickDeadzoneLabel.Text = "4%";
+        StickCurveCombo.SelectedIndex = 0;
+        StickOuterDzSlider.Value = 0;
+        StickOuterDzLabel.Text = "0%";
+        StickAntiDzSlider.Value = 0;
+        StickAntiDzLabel.Text = "0%";
+        UpdateStickCurveDescription(0);
+        _loadingUi = false;
+
+        _settings.StickDeadzonePct = 4;
+        _settings.StickCurve = 0;
+        _settings.StickOuterDzPct = 0;
+        _settings.StickAntiDzPct = 0;
+        _settings.Save();
+        RefreshStickTuningSnapshot();
+    }
+
+    private void UpdateStickCurveDescription(int curve)
+    {
+        StickCurveDescTxt.Text = curve switch
+        {
+            1 => "Softens tiny center movements for fine micro-aiming.",
+            2 => "Ramps sensitivity faster near the edge for quick flicks.",
+            _ => "1:1 raw analog output across the full range.",
+        };
+    }
+
+    private void OnStickTuningChanged(object? sender, SelectionChangedEventArgs e) => ApplyStickTuning();
+    private void OnStickTuningSliderChanged(object? sender, RangeBaseValueChangedEventArgs e) => ApplyStickTuning();
+
+    private void ApplyStickTuning()
+    {
+        if (_loadingUi) return;
+        int curve = Math.Clamp(StickCurveCombo.SelectedIndex, 0, 2);
+        int outer = Math.Clamp((int)Math.Round(StickOuterDzSlider.Value), 0, 15);
+        int anti = Math.Clamp((int)Math.Round(StickAntiDzSlider.Value), 0, 20);
+        StickOuterDzLabel.Text = $"{outer}%";
+        StickAntiDzLabel.Text = $"{anti}%";
+        UpdateStickCurveDescription(curve);
+        _settings.StickCurve = curve;
+        _settings.StickOuterDzPct = outer;
+        _settings.StickAntiDzPct = anti;
+        _settings.Save();
+        RefreshStickTuningSnapshot();
+    }
+
     private void OnGyroActivationChanged(object? sender, SelectionChangedEventArgs e) => OnMouseSettingsChanged(sender, e);
     private void OnCalibrateGyroClick(object? sender, RoutedEventArgs e) => _mouse.StartGyroCalibration();
 
@@ -662,6 +1030,21 @@ public partial class MainWindow : Window
         _direct.SetSpeakerGain(val);
     }
 
+    private void OnImpulseModeChanged(object? sender, SelectionChangedEventArgs e) => ApplyImpulseSettings();
+    private void OnImpulseStrengthChanged(object? sender, RangeBaseValueChangedEventArgs e) => ApplyImpulseSettings();
+
+    private void ApplyImpulseSettings()
+    {
+        if (_loadingUi) return;
+        int mode = Math.Clamp(ImpulseModeCombo.SelectedIndex, 0, 2);
+        int strength = Math.Clamp((int)Math.Round(ImpulseStrengthSlider.Value), 0, 100);
+        ImpulseStrengthLabel.Text = $"{strength}%";
+        _settings.ImpulseTriggerMode = mode;
+        _settings.ImpulseTriggerStrengthPct = strength;
+        _settings.Save();
+        _direct.SetImpulseConfig(mode, strength);
+    }
+
     private void OnJumpInputClick(object? sender, RoutedEventArgs e) => SelectNavPage(1);
     private void OnJumpProfilesClick(object? sender, RoutedEventArgs e) => SelectNavPage(2);
     private void OnJumpTesterClick(object? sender, RoutedEventArgs e) => SelectNavPage(3);
@@ -692,6 +1075,11 @@ public partial class MainWindow : Window
             var prof = _settings.Profiles[sel - 1];
             ProfileNameBox.Text = prof.Name;
             ProfileExeBox.Text = prof.ExeName;
+            ProfileOutputModeCombo.SelectedIndex = Math.Clamp(prof.PreferredOutputMode, 0, 2);
+        }
+        else
+        {
+            ProfileOutputModeCombo.SelectedIndex = 0;
         }
         _loadingUi = prev;
         UpdateDashProfileSummary();
@@ -707,6 +1095,7 @@ public partial class MainWindow : Window
             PushSavedProfileToDirect();
             AppliedStatusBadgeTxt.Text = $"Active Profile '{profile.Name}' applied.";
         }
+        _ = ApplyEffectiveOutputModeAsync();
     }
 
     private void OnProfileSelected(object? sender, SelectionChangedEventArgs e)
@@ -719,6 +1108,7 @@ public partial class MainWindow : Window
             var prof = _settings.Profiles[idx];
             ProfileNameBox.Text = prof.Name;
             ProfileExeBox.Text = prof.ExeName;
+            ProfileOutputModeCombo.SelectedIndex = Math.Clamp(prof.PreferredOutputMode, 0, 2);
             ApplySelectedProfile(prof);
         }
     }
@@ -730,8 +1120,9 @@ public partial class MainWindow : Window
         if (string.IsNullOrEmpty(name))
             name = $"Profile {_settings.Profiles.Count + 1}";
         string exe = (ProfileExeBox.Text ?? "").Trim().Replace(".exe", "", StringComparison.OrdinalIgnoreCase);
+        int profOut = Math.Clamp(ProfileOutputModeCombo.SelectedIndex, 0, 2);
 
-        var captured = ControllerProfile.CaptureFrom(name, exe, _settings);
+        var captured = ControllerProfile.CaptureFrom(name, exe, _settings, profOut);
         int existing = _settings.Profiles.FindIndex(p => string.Equals(p.Name, name, StringComparison.OrdinalIgnoreCase));
         if (existing >= 0) _settings.Profiles[existing] = captured;
         else _settings.Profiles.Add(captured);
@@ -739,6 +1130,7 @@ public partial class MainWindow : Window
         _settings.ActiveProfileName = name;
         _settings.Save();
         RefreshProfileCombo();
+        _ = ApplyEffectiveOutputModeAsync();
     }
 
     private void OnDeleteProfileClick(object? sender, RoutedEventArgs e)
@@ -751,8 +1143,10 @@ public partial class MainWindow : Window
             _settings.ActiveProfileName = "Default";
             ProfileNameBox.Text = "";
             ProfileExeBox.Text = "";
+            ProfileOutputModeCombo.SelectedIndex = 0;
             _settings.Save();
             RefreshProfileCombo();
+            _ = ApplyEffectiveOutputModeAsync();
         }
     }
 
@@ -762,30 +1156,6 @@ public partial class MainWindow : Window
         _settings.AutoSwitchProfiles = AutoSwitchProfileChk.IsChecked == true;
         _settings.Save();
         UpdateDashProfileSummary();
-    }
-
-    private void CheckForegroundProfileAutoSwitch()
-    {
-        if (!_settings.AutoSwitchProfiles || _loadingUi) return;
-        _settings.Profiles ??= [];
-        if (_settings.Profiles.Count == 0) return;
-
-        string? proc = _platform.GetForegroundProcessName();
-        if (string.IsNullOrWhiteSpace(proc) ||
-            string.Equals(proc, "SensaDS5Direct", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(proc, _lastForegroundProc, StringComparison.OrdinalIgnoreCase))
-            return;
-
-        _lastForegroundProc = proc;
-        var match = _settings.Profiles.FirstOrDefault(p =>
-            !string.IsNullOrWhiteSpace(p.ExeName) &&
-            string.Equals(p.ExeName.Trim().Replace(".exe", "", StringComparison.OrdinalIgnoreCase), proc, StringComparison.OrdinalIgnoreCase));
-
-        if (match != null && !string.Equals(_settings.ActiveProfileName, match.Name, StringComparison.OrdinalIgnoreCase))
-        {
-            ApplySelectedProfile(match);
-            RefreshProfileCombo();
-        }
     }
 
     private void OnCircTestToggleClick(object? sender, RoutedEventArgs e)
@@ -923,7 +1293,8 @@ public partial class MainWindow : Window
     private void OnTestHeavyThumpClick(object? s, RoutedEventArgs e) => _direct.TriggerTestPulse(220, 220, 500);
     private void OnTestRumbleLeftClick(object? s, RoutedEventArgs e) => _direct.TriggerTestPulse(0, 180, 400);
     private void OnTestRumbleRightClick(object? s, RoutedEventArgs e) => _direct.TriggerTestPulse(180, 0, 400);
-    private void OnTestImpulseTriggersClick(object? s, RoutedEventArgs e) => _direct.TriggerImpulseTest(85, 650);
+    private void OnTestImpulseTriggersClick(object? s, RoutedEventArgs e)
+        => _direct.TriggerImpulseTest(Math.Clamp(_settings.ImpulseTriggerStrengthPct, 25, 100), 650);
 
     private void OnTriggerSliderChanged(object? sender, RangeBaseValueChangedEventArgs e)
     {
@@ -1033,15 +1404,17 @@ public partial class MainWindow : Window
     protected override void OnClosed(EventArgs e)
     {
         Program.RestoreRequested -= RestoreFromTray;
+        _xbox.RumbleChanged -= OnXboxRumbleChanged;
         if (_trayIcon != null)
         {
             _trayIcon.IsVisible = false;
             _trayIcon.Dispose();
         }
         _hotplugTimer.Stop();
-        _profileTimer.Stop();
+        _gameWatchTimer.Stop();
         _mouse.ReleaseAllButtons(_platform);
         _direct.Dispose();
+        _xbox.Dispose();
         base.OnClosed(e);
     }
 }

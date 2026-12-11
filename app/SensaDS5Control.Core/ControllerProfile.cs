@@ -4,6 +4,13 @@ public sealed class ControllerProfile
 {
     public string Name { get; set; } = "Default";
     public string ExeName { get; set; } = "";
+    public int PreferredOutputMode { get; set; } // 0=Auto (Detect), 1=Force DualSense, 2=Force Xbox 360
+    public int StickDeadzonePct { get; set; } = 4;
+    public int StickCurve { get; set; }
+    public int StickOuterDzPct { get; set; }
+    public int StickAntiDzPct { get; set; }
+    public int ImpulseTriggerMode { get; set; } = 1;
+    public int ImpulseTriggerStrengthPct { get; set; } = 85;
     public int SpeakerVolumePct { get; set; } = 100;
     public int SpeakerGain { get; set; } = 6;
     public bool TouchpadMouse { get; set; }
@@ -19,10 +26,17 @@ public sealed class ControllerProfile
     public byte LedG { get; set; } = 160;
     public byte LedB { get; set; } = 255;
 
-    public static ControllerProfile CaptureFrom(string name, string exeName, AppSettings s) => new()
+    public static ControllerProfile CaptureFrom(string name, string exeName, AppSettings s, int preferredOutputMode = 0) => new()
     {
         Name = name,
         ExeName = exeName,
+        PreferredOutputMode = Math.Clamp(preferredOutputMode, 0, 2),
+        StickDeadzonePct = s.StickDeadzonePct,
+        StickCurve = s.StickCurve,
+        StickOuterDzPct = s.StickOuterDzPct,
+        StickAntiDzPct = s.StickAntiDzPct,
+        ImpulseTriggerMode = s.ImpulseTriggerMode,
+        ImpulseTriggerStrengthPct = s.ImpulseTriggerStrengthPct,
         SpeakerVolumePct = s.SpeakerVolumePct,
         SpeakerGain = s.SpeakerGain,
         TouchpadMouse = s.TouchpadMouse,
@@ -42,6 +56,12 @@ public sealed class ControllerProfile
     public void ApplyTo(AppSettings s)
     {
         s.ActiveProfileName = Name;
+        s.StickDeadzonePct = StickDeadzonePct;
+        s.StickCurve = StickCurve;
+        s.StickOuterDzPct = StickOuterDzPct;
+        s.StickAntiDzPct = StickAntiDzPct;
+        s.ImpulseTriggerMode = ImpulseTriggerMode;
+        s.ImpulseTriggerStrengthPct = ImpulseTriggerStrengthPct;
         s.SpeakerVolumePct = SpeakerVolumePct;
         s.SpeakerGain = SpeakerGain;
         s.TouchpadMouse = TouchpadMouse;

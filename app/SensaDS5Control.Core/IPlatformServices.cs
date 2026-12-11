@@ -1,5 +1,36 @@
 namespace SensaDS5Control.Core;
 
+public enum GameInputClassification
+{
+    NotGame,
+    UnknownGame,
+    XboxOnly,
+    DualSenseOnly,
+    BothSupported
+}
+
+public sealed record GameDetectionResult(
+    string ProcessName,
+    string ExePath,
+    GameInputClassification Classification,
+    string Summary,
+    bool AntiCheatProtected,
+    bool HasXInput,
+    bool HasDualSenseSdk,
+    bool HasSdl);
+
+public sealed record VirtualDriverStatus(
+    bool ViGEmInstalled,
+    bool HidHideInstalled,
+    bool IsAdministrator,
+    string? ErrorHint);
+
+public sealed record XboxStickTuning(
+    int DeadzonePct,
+    int Curve,
+    int OuterDeadzonePct,
+    int AntiDeadzonePct);
+
 public sealed record DirectControllerProbe(
     string DevicePath,
     string DisplayName,
@@ -7,7 +38,8 @@ public sealed record DirectControllerProbe(
     ushort VendorId,
     ushort ProductId,
     int InputReportLength,
-    int OutputReportLength);
+    int OutputReportLength,
+    string InstanceId = "");
 
 public interface IDirectDualSenseTransport : IDisposable
 {
@@ -21,10 +53,23 @@ public interface IDirectDualSenseTransport : IDisposable
     bool GetFeatureReport(byte[] report);
 }
 
+public interface IVirtualXboxService : IDisposable
+{
+    bool IsActive { get; }
+    event Action<byte, byte>? RumbleChanged;
+    VirtualDriverStatus ProbeDrivers();
+    bool TryStart(string? physicalInstanceId, out string? errorMessage);
+    void Stop();
+    void Submit(TelemetrySample sample, XboxStickTuning tuning);
+}
+
 public interface IPlatformServices
 {
     IReadOnlyList<DirectControllerProbe> ProbeDirectControllers();
-    IDirectDualSenseTransport? OpenDirectDualSense(DirectControllerProbe probe);
+    IDirectDualSenseTransport? OpenDirectDualSense(DirectControllerProbe probe, bool exclusive = false);
+    IVirtualXboxService CreateVirtualXboxService();
+    (uint Pid, string ProcessName, string? ExePath)? GetForegroundProcessInfo();
+    GameDetectionResult InspectGameSupport(uint pid, string processName, string? exePath, bool allowLiveModuleScan = true);
     void MoveMouseRelative(int dx, int dy);
     void MouseLeftClick(bool down);
     void MouseRightClick(bool down);

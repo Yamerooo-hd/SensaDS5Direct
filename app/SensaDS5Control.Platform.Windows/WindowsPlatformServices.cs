@@ -84,6 +84,11 @@ public sealed class WindowsPlatformServices : IPlatformServices
                     if (!string.IsNullOrWhiteSpace(s)) prod = s;
                 }
 
+                string instId = "";
+                var instBuf = new char[512];
+                if (SetupDiGetDeviceInstanceId(devInfo, ref devData, instBuf, instBuf.Length, out int instLen) && instLen > 0)
+                    instId = new string(instBuf, 0, Math.Min(instLen, instBuf.Length)).TrimEnd('\0');
+
                 if (results.All(r => !string.Equals(r.DevicePath, path, StringComparison.OrdinalIgnoreCase)))
                 {
                     results.Add(new DirectControllerProbe(
@@ -93,7 +98,8 @@ public sealed class WindowsPlatformServices : IPlatformServices
                         VendorId: attr.VendorID,
                         ProductId: attr.ProductID,
                         InputReportLength: caps.InputReportByteLength,
-                        OutputReportLength: caps.OutputReportByteLength));
+                        OutputReportLength: caps.OutputReportByteLength,
+                        InstanceId: instId));
                 }
             }
         }
@@ -134,9 +140,27 @@ public sealed class WindowsPlatformServices : IPlatformServices
         return parents;
     }
 
-    public IDirectDualSenseTransport? OpenDirectDualSense(DirectControllerProbe probe)
+    public IDirectDualSenseTransport? OpenDirectDualSense(DirectControllerProbe probe, bool exclusive = false)
     {
-        var handle = CreateFileW(
+        SafeFileHandle? handle = null;
+        if (exclusive)
+        {
+            handle = CreateFileW(
+                probe.DevicePath,
+                GENERIC_READ | GENERIC_WRITE,
+                0,
+                nint.Zero,
+                OPEN_EXISTING,
+                FILE_FLAG_OVERLAPPED,
+                nint.Zero);
+            if (handle.IsInvalid)
+            {
+                handle.Dispose();
+                handle = null;
+            }
+        }
+
+        handle ??= CreateFileW(
             probe.DevicePath,
             GENERIC_READ | GENERIC_WRITE,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
@@ -144,6 +168,7 @@ public sealed class WindowsPlatformServices : IPlatformServices
             OPEN_EXISTING,
             FILE_FLAG_OVERLAPPED,
             nint.Zero);
+
         if (handle.IsInvalid)
         {
             handle.Dispose();
@@ -151,6 +176,14 @@ public sealed class WindowsPlatformServices : IPlatformServices
         }
         return new WindowsDirectDualSenseTransport(handle, probe);
     }
+
+    public IVirtualXboxService CreateVirtualXboxService() => new WindowsVirtualXboxService();
+
+    public (uint Pid, string ProcessName, string? ExePath)? GetForegroundProcessInfo()
+        => GameSupportDetector.GetForegroundProcessInfo();
+
+    public GameDetectionResult InspectGameSupport(uint pid, string processName, string? exePath, bool allowLiveModuleScan = true)
+        => GameSupportDetector.InspectGameSupport(pid, processName, exePath, allowLiveModuleScan);
 
     public void MoveMouseRelative(int dx, int dy) => SendMouse(0x0001, dx, dy, 0);
     public void MouseLeftClick(bool down) => SendMouse(down ? 0x0002u : 0x0004u, 0, 0, 0);
