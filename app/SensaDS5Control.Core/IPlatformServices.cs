@@ -73,6 +73,7 @@ public interface IVirtualXboxService : IDisposable
     event Action<byte, byte>? RumbleChanged;
     VirtualDriverStatus ProbeDrivers();
     bool TryStart(string? physicalInstanceId, out string? errorMessage);
+    void RefreshPhysicalDeviceHide(string? physicalInstanceId);
     void Stop();
     void Submit(TelemetrySample sample, XboxStickTuning tuning);
 }

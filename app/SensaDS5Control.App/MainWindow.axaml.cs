@@ -663,6 +663,8 @@ public partial class MainWindow : Window
             else
             {
                 activeXbox = true;
+                if (!_xbox.IsPhysicalHidden && !string.IsNullOrWhiteSpace(_direct.ActiveInstanceId))
+                    await Task.Run(() => _xbox.RefreshPhysicalDeviceHide(_direct.ActiveInstanceId));
             }
         }
         else if (_xbox.IsActive)
