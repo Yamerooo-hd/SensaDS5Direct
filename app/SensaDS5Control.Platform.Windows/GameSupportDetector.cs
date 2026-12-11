@@ -40,6 +40,29 @@ internal static class GameSupportDetector
                 catch { return null; }
             }
 
+            // UWP / Microsoft Store / Xbox App games (e.g. Forza Horizon 5) sit inside ApplicationFrameHost's CoreWindow child
+            if (string.Equals(procName, "ApplicationFrameHost", StringComparison.OrdinalIgnoreCase))
+            {
+                uint childPid = FindUwpChildProcessPid(hwnd, pid);
+                if (childPid != 0)
+                {
+                    pid = childPid;
+                    exePath = QueryProcessPath(pid);
+                    procName = !string.IsNullOrWhiteSpace(exePath)
+                        ? Path.GetFileNameWithoutExtension(exePath)
+                        : "";
+                    if (string.IsNullOrWhiteSpace(procName))
+                    {
+                        try
+                        {
+                            using var cproc = System.Diagnostics.Process.GetProcessById((int)pid);
+                            procName = cproc.ProcessName;
+                        }
+                        catch { return null; }
+                    }
+                }
+            }
+
             if (string.IsNullOrWhiteSpace(procName)) return null;
             return (pid, procName, exePath);
         }
@@ -93,7 +116,11 @@ internal static class GameSupportDetector
         }
 
         bool hasXInput = signals.Any(s => s.StartsWith("xinput", StringComparison.OrdinalIgnoreCase));
-        bool hasGameInput = signals.Any(s => s.Contains("gameinput", StringComparison.OrdinalIgnoreCase));
+        bool hasGameInput = signals.Any(s =>
+            s.Contains("gameinput", StringComparison.OrdinalIgnoreCase) ||
+            s.Contains("windows.gaming.input", StringComparison.OrdinalIgnoreCase) ||
+            s.Contains("xgameruntime", StringComparison.OrdinalIgnoreCase) ||
+            s.Contains("gamingtcui", StringComparison.OrdinalIgnoreCase));
         bool hasDualSenseSdk = signals.Any(s =>
             s.Contains("scepad", StringComparison.OrdinalIgnoreCase) ||
             s.Contains("dualsense", StringComparison.OrdinalIgnoreCase) ||
@@ -103,6 +130,11 @@ internal static class GameSupportDetector
             s.StartsWith("sdl2", StringComparison.OrdinalIgnoreCase) ||
             s.StartsWith("sdl3", StringComparison.OrdinalIgnoreCase) ||
             s.StartsWith("rewired", StringComparison.OrdinalIgnoreCase));
+        bool inKnownGameLibrary =
+            safeExe.Contains(@"\steamapps\common\", StringComparison.OrdinalIgnoreCase) ||
+            safeExe.Contains(@"\XboxGames\", StringComparison.OrdinalIgnoreCase) ||
+            safeExe.Contains(@"\WindowsApps\", StringComparison.OrdinalIgnoreCase) ||
+            safeExe.Contains(@"\Epic Games\", StringComparison.OrdinalIgnoreCase);
         bool hasGraphicsOrEngine = signals.Any(s =>
             s.StartsWith("d3d11", StringComparison.OrdinalIgnoreCase) ||
             s.StartsWith("d3d12", StringComparison.OrdinalIgnoreCase) ||
@@ -112,10 +144,15 @@ internal static class GameSupportDetector
             s.Contains("unityplayer", StringComparison.OrdinalIgnoreCase) ||
             s.Contains("steam_api", StringComparison.OrdinalIgnoreCase) ||
             s.Contains("eossdk", StringComparison.OrdinalIgnoreCase)) ||
-            safeExe.Contains("-Win64-Shipping", StringComparison.OrdinalIgnoreCase);
+            safeExe.Contains("-Win64-Shipping", StringComparison.OrdinalIgnoreCase) ||
+            inKnownGameLibrary;
 
         bool dualCapable = hasDualSenseSdk || hasSdl;
-        bool xboxCapable = hasXInput || hasGameInput;
+        bool xboxCapable = hasXInput || hasGameInput ||
+            (processName.Contains("forza", StringComparison.OrdinalIgnoreCase) && !xboxCapableFallbackSkip(processName));
+
+        static bool xboxCapableFallbackSkip(string p) =>
+            p.Contains("installer", StringComparison.OrdinalIgnoreCase);
 
         if (!hasGraphicsOrEngine && !dualCapable && !xboxCapable)
         {
@@ -217,7 +254,14 @@ internal static class GameSupportDetector
             fs.Position = optStart + dataDirOffset + 8; // IMAGE_DIRECTORY_ENTRY_IMPORT (index 1)
             uint importRva = br.ReadUInt32();
             uint importSize = br.ReadUInt32();
-            if (importRva == 0 || importSize == 0) return list;
+            uint delayRva = 0, delaySize = 0;
+            if (optStart + dataDirOffset + 13 * 8 + 8 <= fs.Length && dataDirOffset + 13 * 8 + 8 <= optSize)
+            {
+                fs.Position = optStart + dataDirOffset + 13 * 8; // IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT (index 13)
+                delayRva = br.ReadUInt32();
+                delaySize = br.ReadUInt32();
+            }
+            if ((importRva == 0 || importSize == 0) && (delayRva == 0 || delaySize == 0)) return list;
 
             fs.Position = optStart + optSize;
             var sections = new (uint VirtAddr, uint VirtSize, uint RawPtr, uint RawSize)[Math.Min((int)numSections, 96)];
@@ -243,28 +287,59 @@ internal static class GameSupportDetector
                 return -1;
             }
 
-            long impOff = RvaToOffset(importRva);
-            if (impOff < 0 || impOff + 20 > fs.Length) return list;
-
-            for (int idx = 0; idx < 256; idx++)
+            if (importRva != 0 && importSize != 0)
             {
-                fs.Position = impOff + idx * 20;
-                if (fs.Position + 20 > fs.Length) break;
-                uint oft = br.ReadUInt32();
-                fs.Position += 8; // TimeDateStamp + ForwarderChain
-                uint nameRva = br.ReadUInt32();
-                uint ft = br.ReadUInt32();
-                if (oft == 0 && nameRva == 0 && ft == 0) break;
+                long impOff = RvaToOffset(importRva);
+                if (impOff >= 0 && impOff + 20 <= fs.Length)
+                {
+                    for (int idx = 0; idx < 256; idx++)
+                    {
+                        fs.Position = impOff + idx * 20;
+                        if (fs.Position + 20 > fs.Length) break;
+                        uint oft = br.ReadUInt32();
+                        fs.Position += 8; // TimeDateStamp + ForwarderChain
+                        uint nameRva = br.ReadUInt32();
+                        uint ft = br.ReadUInt32();
+                        if (oft == 0 && nameRva == 0 && ft == 0) break;
 
-                long nameOff = RvaToOffset(nameRva);
-                if (nameOff <= 0 || nameOff >= fs.Length) continue;
-                fs.Position = nameOff;
-                var sb = new StringBuilder(64);
-                int b;
-                while (sb.Length < 128 && (b = fs.ReadByte()) > 0)
-                    sb.Append((char)b);
-                if (sb.Length > 0)
-                    list.Add(sb.ToString());
+                        long nameOff = RvaToOffset(nameRva);
+                        if (nameOff <= 0 || nameOff >= fs.Length) continue;
+                        fs.Position = nameOff;
+                        var sb = new StringBuilder(64);
+                        int b;
+                        while (sb.Length < 128 && (b = fs.ReadByte()) > 0)
+                            sb.Append((char)b);
+                        if (sb.Length > 0)
+                            list.Add(sb.ToString());
+                    }
+                }
+            }
+
+            if (delayRva != 0 && delaySize != 0)
+            {
+                long delOff = RvaToOffset(delayRva);
+                if (delOff >= 0 && delOff + 32 <= fs.Length)
+                {
+                    for (int idx = 0; idx < 256; idx++)
+                    {
+                        fs.Position = delOff + idx * 32;
+                        if (fs.Position + 32 > fs.Length) break;
+                        uint attrs = br.ReadUInt32();
+                        uint nameRva = br.ReadUInt32();
+                        fs.Position += 24;
+                        if (attrs == 0 && nameRva == 0) break;
+
+                        long nameOff = RvaToOffset(nameRva);
+                        if (nameOff <= 0 || nameOff >= fs.Length) continue;
+                        fs.Position = nameOff;
+                        var sb = new StringBuilder(64);
+                        int b;
+                        while (sb.Length < 128 && (b = fs.ReadByte()) > 0)
+                            sb.Append((char)b);
+                        if (sb.Length > 0)
+                            list.Add(sb.ToString());
+                    }
+                }
             }
         }
         catch { }
@@ -334,6 +409,27 @@ internal static class GameSupportDetector
         [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
         public string szExePath;
     }
+
+    private static uint FindUwpChildProcessPid(IntPtr parentHwnd, uint hostPid)
+    {
+        uint found = 0;
+        EnumChildWindows(parentHwnd, (childHwnd, _) =>
+        {
+            GetWindowThreadProcessId(childHwnd, out uint childPid);
+            if (childPid != 0 && childPid != hostPid)
+            {
+                found = childPid;
+                return false;
+            }
+            return true;
+        }, IntPtr.Zero);
+        return found;
+    }
+
+    private delegate bool EnumWindowsProc(IntPtr hwnd, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    private static extern bool EnumChildWindows(IntPtr hWndParent, EnumWindowsProc lpEnumFunc, IntPtr lParam);
 
     [DllImport("user32.dll")]
     private static extern IntPtr GetForegroundWindow();

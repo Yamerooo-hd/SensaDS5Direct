@@ -294,14 +294,17 @@ public sealed class WindowsAudioHapticsService : IAudioHapticsService
         private bool _readyPcmValid;
         private float _envL, _envR;
         private float _slowEnvL, _slowEnvR;
-        private float _refPeak = 0.28f;
+        private float _refPeak = 0.08f;
+        private float _hapticEnvL, _hapticEnvR;
+        private float _hapticRefPeak = 0.032f;
         private float _smoothOutL, _smoothOutR;
+        private float _smoothHapticL, _smoothHapticR;
 
         public LoopbackHapticDsp(uint sampleRate)
         {
             float sr = Math.Max(8000f, sampleRate);
-            _lpBassAlpha = 1f - MathF.Exp(-2f * MathF.PI * 80f / sr);
-            _lpPunchAlpha = 1f - MathF.Exp(-2f * MathF.PI * 260f / sr);
+            _lpBassAlpha = 1f - MathF.Exp(-2f * MathF.PI * 100f / sr);
+            _lpPunchAlpha = 1f - MathF.Exp(-2f * MathF.PI * 300f / sr);
             _lpHaptic1kAlpha = 1f - MathF.Exp(-2f * MathF.PI * 1000f / sr);
             _resampleStep = 3000f / sr;
         }
@@ -310,8 +313,8 @@ public sealed class WindowsAudioHapticsService : IAudioHapticsService
         {
             if (!_readyPcmValid) return ZeroPcm64;
             _readyPcmValid = false;
-            float peak = MathF.Max(_envL, _envR);
-            if (peak <= 0.022f) return ZeroPcm64;
+            float hPeak = MathF.Max(_hapticEnvL, _hapticEnvR);
+            if (hPeak <= 0.0035f) return ZeroPcm64;
             var copy = new sbyte[64];
             Buffer.BlockCopy(_readyPcm, 0, copy, 0, 64);
             return copy;
@@ -319,11 +322,14 @@ public sealed class WindowsAudioHapticsService : IAudioHapticsService
 
         public void TickSilence()
         {
-            _envL *= 0.70f;
-            _envR *= 0.70f;
+            _envL *= 0.72f;
+            _envR *= 0.72f;
+            _hapticEnvL *= 0.72f;
+            _hapticEnvR *= 0.72f;
             _slowEnvL *= 0.94f;
             _slowEnvR *= 0.94f;
-            _refPeak = MathF.Max(0.24f, _refPeak * 0.996f);
+            _refPeak = MathF.Max(0.06f, _refPeak * 0.996f);
+            _hapticRefPeak = MathF.Max(0.032f, _hapticRefPeak * 0.995f);
         }
 
         public void ProcessBuffer(byte[] data, int frames, int channels, int bitsPerSample, bool isFloat, int gainPct)
@@ -332,6 +338,7 @@ public sealed class WindowsAudioHapticsService : IAudioHapticsService
 
             float peakL = 0f, peakR = 0f;
             double sumSqL = 0, sumSqR = 0;
+            double hapSumSqL = 0, hapSumSqR = 0;
             float transL = 0f, transR = 0f;
 
             int bytesPerSample = bitsPerSample / 8;
@@ -389,21 +396,27 @@ public sealed class WindowsAudioHapticsService : IAudioHapticsService
                 _hapticLpf2R += _lpHaptic1kAlpha * (_hapticLpf1R - _hapticLpf2R);
                 _hpfL += 0.004f * (_hapticLpf2L - _hpfL);
                 _hpfR += 0.004f * (_hapticLpf2R - _hpfR);
+                float bpL = _hapticLpf2L - _hpfL;
+                float bpR = _hapticLpf2R - _hpfR;
+                hapSumSqL += bpL * bpL;
+                hapSumSqR += bpR * bpR;
 
                 _resamplePhase += _resampleStep;
                 if (_resamplePhase >= 1f)
                 {
                     _resamplePhase -= 1f;
-                    _buildingL[_buildingIdx] = _hapticLpf2L - _hpfL;
-                    _buildingR[_buildingIdx] = _hapticLpf2R - _hpfR;
+                    _buildingL[_buildingIdx] = bpL;
+                    _buildingR[_buildingIdx] = bpR;
                     _buildingIdx++;
                     if (_buildingIdx >= 32)
                     {
-                        float gain = gainPct / 100f;
+                        // Adaptive boost so quiet precision games (e.g. Control Resonant 1..10% cues) feel tactile on 0x36 VCA
+                        float dynScale = Math.Clamp(0.08f / MathF.Max(0.025f, _hapticRefPeak), 1.4f, 3.6f);
+                        float gain = (gainPct / 100f) * dynScale;
                         for (int k = 0; k < 32; k++)
                         {
-                            _readyPcm[k * 2] = (sbyte)Math.Clamp((int)MathF.Round(MathF.Tanh(_buildingL[k] * gain * 1.4f) * 127f), -127, 127);
-                            _readyPcm[k * 2 + 1] = (sbyte)Math.Clamp((int)MathF.Round(MathF.Tanh(_buildingR[k] * gain * 1.4f) * 127f), -127, 127);
+                            _readyPcm[k * 2] = (sbyte)Math.Clamp((int)MathF.Round(MathF.Tanh(_buildingL[k] * gain) * 127f), -127, 127);
+                            _readyPcm[k * 2 + 1] = (sbyte)Math.Clamp((int)MathF.Round(MathF.Tanh(_buildingR[k] * gain) * 127f), -127, 127);
                         }
                         _readyPcmValid = true;
                         _buildingIdx = 0;
@@ -413,46 +426,67 @@ public sealed class WindowsAudioHapticsService : IAudioHapticsService
 
             float rmsL = MathF.Sqrt((float)(sumSqL / frames));
             float rmsR = MathF.Sqrt((float)(sumSqR / frames));
-            // Emphasize transient hits + genuine sub-bass explosions rather than steady dialogue/music
-            float subL = MathF.Max(0f, rmsL - 0.040f);
-            float subR = MathF.Max(0f, rmsR - 0.040f);
-            float rawL = subL * 0.70f + transL * 0.75f;
-            float rawR = subR * 0.70f + transR * 0.75f;
+            float rawL = rmsL * 0.75f + transL * 0.85f;
+            float rawR = rmsR * 0.75f + transR * 0.85f;
 
             _envL = rawL > _envL ? _envL + 0.65f * (rawL - _envL) : _envL + 0.35f * (rawL - _envL);
             _envR = rawR > _envR ? _envR + 0.65f * (rawR - _envR) : _envR + 0.35f * (rawR - _envR);
 
             float maxEnv = MathF.Max(_envL, _envR);
             if (maxEnv > _refPeak)
-                _refPeak = MathF.Min(0.90f, _refPeak + 0.25f * (maxEnv - _refPeak));
+                _refPeak = MathF.Min(0.75f, _refPeak + 0.25f * (maxEnv - _refPeak));
             else
-                _refPeak = MathF.Max(0.24f, _refPeak * 0.997f);
+                _refPeak = MathF.Max(0.06f, _refPeak * 0.996f);
+
+            float hapRmsL = MathF.Sqrt((float)(hapSumSqL / frames));
+            float hapRmsR = MathF.Sqrt((float)(hapSumSqR / frames));
+            _hapticEnvL = hapRmsL > _hapticEnvL ? _hapticEnvL + 0.70f * (hapRmsL - _hapticEnvL) : _hapticEnvL + 0.30f * (hapRmsL - _hapticEnvL);
+            _hapticEnvR = hapRmsR > _hapticEnvR ? _hapticEnvR + 0.70f * (hapRmsR - _hapticEnvR) : _hapticEnvR + 0.30f * (hapRmsR - _hapticEnvR);
+
+            float maxHap = MathF.Max(_hapticEnvL, _hapticEnvR);
+            if (maxHap > _hapticRefPeak)
+                _hapticRefPeak = MathF.Min(0.55f, _hapticRefPeak + 0.22f * (maxHap - _hapticRefPeak));
+            else
+                _hapticRefPeak = MathF.Max(0.032f, _hapticRefPeak * 0.995f);
         }
 
         public (byte L, byte R, double PeakL, double PeakR) ComputeOutput(int gainPct)
         {
-            const float Floor = 0.032f;
+            const float MotorFloor = 0.010f;
+            const float HapticFloor = 0.0035f;
             float gain = gainPct / 100f;
 
-            float Norm(float env)
+            float NormMotor(float env)
             {
-                if (env <= Floor) return 0f;
-                float n = (env - Floor) / MathF.Max(0.12f, _refPeak - Floor);
+                if (env <= MotorFloor) return 0f;
+                float n = (env - MotorFloor) / MathF.Max(0.035f, _refPeak - MotorFloor);
                 return Math.Clamp(n * gain, 0f, 1f);
             }
 
-            float targetL = Norm(_envL);
-            float targetR = Norm(_envR);
+            float NormHaptic(float env)
+            {
+                if (env <= HapticFloor) return 0f;
+                float n = (env - HapticFloor) / MathF.Max(0.020f, _hapticRefPeak - HapticFloor);
+                return Math.Clamp(n * gain, 0f, 1f);
+            }
 
-            _smoothOutL = targetL > _smoothOutL ? _smoothOutL + 0.65f * (targetL - _smoothOutL) : _smoothOutL * 0.58f;
-            _smoothOutR = targetR > _smoothOutR ? _smoothOutR + 0.65f * (targetR - _smoothOutR) : _smoothOutR * 0.58f;
+            float targetL = NormMotor(_envL);
+            float targetR = NormMotor(_envR);
+            _smoothOutL = targetL > _smoothOutL ? _smoothOutL + 0.65f * (targetL - _smoothOutL) : _smoothOutL * 0.62f;
+            _smoothOutR = targetR > _smoothOutR ? _smoothOutR + 0.65f * (targetR - _smoothOutR) : _smoothOutR * 0.62f;
+            if (_smoothOutL < 0.04f) _smoothOutL = 0f;
+            if (_smoothOutR < 0.04f) _smoothOutR = 0f;
 
-            if (_smoothOutL < 0.055f) _smoothOutL = 0f;
-            if (_smoothOutR < 0.055f) _smoothOutR = 0f;
+            float hTargetL = NormHaptic(_hapticEnvL);
+            float hTargetR = NormHaptic(_hapticEnvR);
+            _smoothHapticL = hTargetL > _smoothHapticL ? _smoothHapticL + 0.70f * (hTargetL - _smoothHapticL) : _smoothHapticL * 0.65f;
+            _smoothHapticR = hTargetR > _smoothHapticR ? _smoothHapticR + 0.70f * (hTargetR - _smoothHapticR) : _smoothHapticR * 0.65f;
+            if (_smoothHapticL < 0.015f) _smoothHapticL = 0f;
+            if (_smoothHapticR < 0.015f) _smoothHapticR = 0f;
 
-            byte bL = _smoothOutL <= 0f ? (byte)0 : (byte)Math.Clamp((int)MathF.Round(MathF.Pow(_smoothOutL, 1.10f) * 220f), 16, 255);
-            byte bR = _smoothOutR <= 0f ? (byte)0 : (byte)Math.Clamp((int)MathF.Round(MathF.Pow(_smoothOutR, 1.10f) * 220f), 16, 255);
-            return (bL, bR, Math.Clamp(_smoothOutL * 100.0, 0.0, 100.0), Math.Clamp(_smoothOutR * 100.0, 0.0, 100.0));
+            byte bL = _smoothOutL <= 0f ? (byte)0 : (byte)Math.Clamp((int)MathF.Round(MathF.Pow(_smoothOutL, 0.95f) * 215f), 16, 255);
+            byte bR = _smoothOutR <= 0f ? (byte)0 : (byte)Math.Clamp((int)MathF.Round(MathF.Pow(_smoothOutR, 0.95f) * 215f), 16, 255);
+            return (bL, bR, Math.Clamp(_smoothHapticL * 100.0, 0.0, 100.0), Math.Clamp(_smoothHapticR * 100.0, 0.0, 100.0));
         }
 
         private static float ReadSample(byte[] buf, int off, int bits, bool isFloat)

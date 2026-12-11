@@ -79,7 +79,7 @@ public sealed class DirectDualSenseClient : IDisposable
     public bool Connect(IPlatformServices platform, DirectControllerProbe probe, bool exclusive = false)
     {
         long gen = Interlocked.Increment(ref _sessionGen);
-        CloseCurrent(null);
+        CloseCurrent(null, waitDispose: true);
 
         var transport = platform.OpenDirectDualSense(probe, exclusive);
         if (transport == null || !transport.IsOpen)
@@ -101,7 +101,7 @@ public sealed class DirectDualSenseClient : IDisposable
         ActiveDeviceName = probe.DisplayName;
         ActiveDevicePath = probe.DevicePath;
         ActiveInstanceId = probe.InstanceId;
-        IsExclusive = exclusive;
+        IsExclusive = transport.IsExclusive;
 
         ConnectionChanged?.Invoke(true, probe.DisplayName);
 
@@ -117,7 +117,7 @@ public sealed class DirectDualSenseClient : IDisposable
         CloseCurrent(reason);
     }
 
-    private void CloseCurrent(string? reason)
+    private void CloseCurrent(string? reason, bool waitDispose = false)
     {
         var cts = Interlocked.Exchange(ref _cts, null);
         try { cts?.Cancel(); } catch { }
@@ -158,7 +158,15 @@ public sealed class DirectDualSenseClient : IDisposable
 
         if (tr != null)
         {
-            Task.Run(() => { try { tr.Dispose(); } catch { } });
+            if (waitDispose)
+            {
+                // Synchronously finish disposing old HID handle before attempting an exclusive reopen
+                try { tr.Dispose(); } catch { }
+            }
+            else
+            {
+                Task.Run(() => { try { tr.Dispose(); } catch { } });
+            }
         }
 
         if (wasOpen)
@@ -537,7 +545,7 @@ public sealed class DirectDualSenseClient : IDisposable
 
         if (_transport?.IsBluetooth == true)
         {
-            bool anySignal = blk.PeakL > 0.2 || blk.PeakR > 0.2;
+            bool anySignal = blk.PeakL > 0.05 || blk.PeakR > 0.05;
             if (anySignal)
             {
                 Buffer.BlockCopy(blk.Pcm64, 0, _audioPcm64, 0, 64);
