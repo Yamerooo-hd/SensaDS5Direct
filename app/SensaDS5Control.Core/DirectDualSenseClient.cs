@@ -12,8 +12,9 @@ public sealed class DirectDualSenseClient : IDisposable
     private int _txForceInit;
     private long _sessionGen;
     private byte _btSeq;
+    private byte _audioCtr;
 
-    // Live output state mirrored directly to USB 0x02 / BT 0x31 output reports
+    // Live output state mirrored directly to USB 0x02 / BT 0x31 & 0x36 output reports
     private bool _ledOverride;
     private byte _ledR, _ledG, _ledB = 255;
     private byte _micLedMode;
@@ -34,11 +35,22 @@ public sealed class DirectDualSenseClient : IDisposable
     private Timer? _impulseTimer;
     private byte _gameRumbleL;
     private byte _gameRumbleR;
+    private byte _impHoldL;
+    private byte _impHoldR;
+    private long _impHoldUntilLMs;
+    private long _impHoldUntilRMs;
     private long _lastGameRumbleMs;
     private byte _synthRumbleL;
     private byte _synthRumbleR;
-    private int _audioHapticsMode = 0; // 0=Off (Game Only), 1=Games Only (Bass/Impact), 2=All Audio
+    private readonly sbyte[] _audioPcm64 = new sbyte[64];
+    private long _audioPcmUntilMs;
+    private int _audioHapticsMode = 0; // 0=Off (Game Only), 1=Games Only (0x36), 2=All Audio (0x36)
     private volatile bool _audioGameFocused;
+    private int _waveTestFreqHz = 160;
+    private byte _waveTestAmp = 120;
+    private long _waveTestUntilMs;
+    private float _wavePhase;
+    private bool _wasStreaming0x36;
     private int _impulseMode = 1;
     private int _impulseStrengthPct = 85;
     private volatile byte _lastL2;
@@ -55,6 +67,11 @@ public sealed class DirectDualSenseClient : IDisposable
     public string? ActiveDevicePath { get; private set; }
     public string? ActiveInstanceId { get; private set; }
     public bool IsExclusive { get; private set; }
+    public byte LiveGameRumbleL => _gameRumbleL;
+    public byte LiveGameRumbleR => _gameRumbleR;
+    public byte LiveImpPctL { get; private set; }
+    public byte LiveImpPctR { get; private set; }
+    public long XboxFeedbackCount { get; private set; }
 
     public event Action<bool, string?>? ConnectionChanged;
     public event Action<TelemetrySample>? TelemetryReceived;
@@ -116,8 +133,19 @@ public sealed class DirectDualSenseClient : IDisposable
         _impulseTestUntilMs = 0;
         _gameRumbleL = 0;
         _gameRumbleR = 0;
+        _impHoldL = 0;
+        _impHoldR = 0;
+        _impHoldUntilLMs = 0;
+        _impHoldUntilRMs = 0;
         _synthRumbleL = 0;
         _synthRumbleR = 0;
+        _audioPcmUntilMs = 0;
+        _waveTestUntilMs = 0;
+        _wasStreaming0x36 = false;
+        LiveImpPctL = 0;
+        LiveImpPctR = 0;
+        XboxFeedbackCount = 0;
+        Array.Clear(_audioPcm64);
         _impulseActiveL = false;
         _impulseActiveR = false;
 
@@ -147,10 +175,23 @@ public sealed class DirectDualSenseClient : IDisposable
         }
     }
 
-    private bool IsActiveOutputStreaming()
+    private bool IsHapticWaveActive(long nowMs, bool isBt)
+    {
+        if (!isBt) return false;
+        if (nowMs < _waveTestUntilMs) return true;
+        bool recentGame = (nowMs - Volatile.Read(ref _lastGameRumbleMs)) < 1200;
+        if ((_rumbleL | _rumbleR | _gameRumbleL | _gameRumbleR) == 0 && !recentGame &&
+            _audioHapticsMode != 0 && (_audioHapticsMode == 2 || _audioGameFocused) &&
+            nowMs < _audioPcmUntilMs)
+            return true;
+        return false;
+    }
+
+    private bool IsActiveOutputStreaming(long nowMs)
         => _rumbleR > 0 || _rumbleL > 0 ||
            _impulseTestPct > 0 ||
            _gameRumbleL > 0 || _gameRumbleR > 0 ||
+           nowMs < _impHoldUntilLMs || nowMs < _impHoldUntilRMs ||
            _synthRumbleL > 0 || _synthRumbleR > 0 ||
            _impulseActiveL || _impulseActiveR;
 
@@ -165,14 +206,37 @@ public sealed class DirectDualSenseClient : IDisposable
         try { await Task.Delay(15, ct); } catch (OperationCanceledException) { return; }
         FlushOutputState(forceHapticsInit: false);
 
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        long nextWaveTickMs = 0;
+
         while (!ct.IsCancellationRequested && Volatile.Read(ref _sessionGen) == gen && transport.IsOpen)
         {
             try
             {
-                if (IsActiveOutputStreaming())
-                    await _txSignal.WaitAsync(20, ct); // 50 Hz smooth refresh while actuators or triggers are active
+                long nowMs = Environment.TickCount64;
+                bool hapticsWave = IsHapticWaveActive(nowMs, transport.IsBluetooth);
+
+                if (hapticsWave)
+                {
+                    // Stream 0x36 HD Haptic PCM waveforms at ~10.67 ms (93.75 Hz) matching DualSense 3 kHz 32-pair FIFO
+                    long nowSw = sw.ElapsedMilliseconds;
+                    int waitMs = (int)Math.Clamp(nextWaveTickMs - nowSw, 0, 11);
+                    if (waitMs > 0)
+                        await _txSignal.WaitAsync(waitMs, ct);
+                    else if (_txSignal.CurrentCount > 0)
+                        await _txSignal.WaitAsync(0, ct);
+                    nextWaveTickMs = sw.ElapsedMilliseconds + 10;
+                }
+                else if (IsActiveOutputStreaming(nowMs))
+                {
+                    await _txSignal.WaitAsync(20, ct); // 50 Hz refresh while rumble or 0x26 impulse triggers are active
+                    nextWaveTickMs = 0;
+                }
                 else
+                {
                     await _txSignal.WaitAsync(ct);
+                    nextWaveTickMs = 0;
+                }
 
                 bool forceInit = Interlocked.Exchange(ref _txForceInit, 0) != 0;
                 if (forceInit)
@@ -180,7 +244,21 @@ public sealed class DirectDualSenseClient : IDisposable
                     FlushOutputState(forceHapticsInit: true);
                     await Task.Delay(15, ct);
                 }
-                FlushOutputState(forceHapticsInit: false);
+
+                long flushMs = Environment.TickCount64;
+                if (IsHapticWaveActive(flushMs, transport.IsBluetooth))
+                {
+                    Flush0x36HapticState(flushMs);
+                }
+                else
+                {
+                    if (_wasStreaming0x36 && transport.IsBluetooth)
+                    {
+                        _wasStreaming0x36 = false;
+                        SendSilence0x36Frame(transport);
+                    }
+                    FlushOutputState(forceHapticsInit: false);
+                }
             }
             catch (OperationCanceledException) { break; }
             catch { }
@@ -427,11 +505,58 @@ public sealed class DirectDualSenseClient : IDisposable
         RequestFlush();
     }
 
+    public void TriggerHapticWaveTest(int freqHz, int amp, int ms)
+    {
+        if (_transport is not { IsOpen: true }) return;
+        if (_transport.IsBluetooth)
+        {
+            _waveTestFreqHz = Math.Clamp(freqHz, 30, 300);
+            _waveTestAmp = (byte)Math.Clamp(amp, 20, 127);
+            _wavePhase = 0f;
+            int dur = Math.Clamp(ms, 80, 2500);
+            _waveTestUntilMs = Environment.TickCount64 + dur;
+            RequestFlush();
+        }
+        else
+        {
+            // Over USB Wired, HID 0x02 has no 0x36 PCM path (VCA haptics use USB audio CH3/CH4); provide crisp motor tap fallback
+            byte usbAmp = (byte)Math.Clamp(amp * 2, 60, 240);
+            TriggerTestPulse(usbAmp, usbAmp, Math.Clamp(ms / 2, 80, 350));
+        }
+    }
+
+    public void SetAudioHapticBlock(AudioHapticBlock blk)
+    {
+        if (_audioHapticsMode == 0)
+        {
+            _audioPcmUntilMs = 0;
+            _synthRumbleL = 0;
+            _synthRumbleR = 0;
+            return;
+        }
+
+        if (_transport?.IsBluetooth == true)
+        {
+            bool anySignal = blk.PeakL > 0.2 || blk.PeakR > 0.2;
+            if (anySignal)
+            {
+                Buffer.BlockCopy(blk.Pcm64, 0, _audioPcm64, 0, 64);
+                _audioPcmUntilMs = Environment.TickCount64 + 45;
+                RequestFlush();
+            }
+            return;
+        }
+
+        SetAudioSynthRumble(blk.FallbackMotorL, blk.FallbackMotorR);
+    }
+
     public void SetAudioHapticsMode(int mode)
     {
         _audioHapticsMode = Math.Clamp(mode, 0, 2);
         if (_audioHapticsMode == 0)
         {
+            _audioPcmUntilMs = 0;
+            Array.Clear(_audioPcm64);
             _synthRumbleL = 0;
             _synthRumbleR = 0;
         }
@@ -444,6 +569,8 @@ public sealed class DirectDualSenseClient : IDisposable
         _audioGameFocused = inGame;
         if (_audioHapticsMode == 1 && !inGame)
         {
+            _audioPcmUntilMs = 0;
+            Array.Clear(_audioPcm64);
             _synthRumbleL = 0;
             _synthRumbleR = 0;
             RequestFlush();
@@ -469,8 +596,22 @@ public sealed class DirectDualSenseClient : IDisposable
 
     public void SetGameRumble(byte leftHeavy, byte rightLight)
     {
+        XboxFeedbackCount++;
+        long now = Environment.TickCount64;
         if ((leftHeavy | rightLight) != 0)
-            Volatile.Write(ref _lastGameRumbleMs, Environment.TickCount64);
+        {
+            Volatile.Write(ref _lastGameRumbleMs, now);
+            if (leftHeavy >= 6)
+            {
+                _impHoldL = now < _impHoldUntilLMs ? Math.Max(_impHoldL, leftHeavy) : leftHeavy;
+                _impHoldUntilLMs = now + 85;
+            }
+            if (rightLight >= 6)
+            {
+                _impHoldR = now < _impHoldUntilRMs ? Math.Max(_impHoldR, rightLight) : rightLight;
+                _impHoldUntilRMs = now + 85;
+            }
+        }
         if (_gameRumbleL == leftHeavy && _gameRumbleR == rightLight)
             return;
         _gameRumbleL = leftHeavy;
@@ -478,7 +619,7 @@ public sealed class DirectDualSenseClient : IDisposable
         RequestFlush();
     }
 
-    private void ComputeDynamicImpulsePct(byte driveL, byte driveR, long nowMs, out byte outLPct, out byte outRPct)
+    private void ComputeDynamicImpulsePct(long nowMs, out byte outLPct, out byte outRPct)
     {
         if (_impulseTestPct > 0 && nowMs < _impulseTestUntilMs)
         {
@@ -486,6 +627,9 @@ public sealed class DirectDualSenseClient : IDisposable
             outRPct = _impulseTestPct;
             return;
         }
+
+        byte driveL = nowMs < _impHoldUntilLMs ? Math.Max(_gameRumbleL, _impHoldL) : _gameRumbleL;
+        byte driveR = nowMs < _impHoldUntilRMs ? Math.Max(_gameRumbleR, _impHoldR) : _gameRumbleR;
 
         if (_impulseMode == 0 || _impulseStrengthPct <= 0 || (driveL | driveR) == 0)
         {
@@ -499,16 +643,17 @@ public sealed class DirectDualSenseClient : IDisposable
 
         byte ScaleSide(byte raw, byte pullDepth)
         {
-            if (raw < 10) return 0;
-            int pct = (raw * 100 + 127) / 255;
+            if (raw < 6) return 0;
+            // Punchy active curve (36..100%) so even brief/light game rumbles drive unmistakable fp=3..7 kicks
+            int pct = 36 + (raw * 64 + 127) / 255;
             pct = (pct * _impulseStrengthPct + 50) / 100;
             if (_impulseMode == 2)
             {
                 if (pullDepth < 20) return 0;
-                int pullScale = 35 + ((pullDepth - 20) * 65 / 235);
+                int pullScale = 45 + ((pullDepth - 20) * 55 / 235);
                 pct = (pct * pullScale + 50) / 100;
             }
-            return (byte)Math.Clamp(pct, 12, 100);
+            return (byte)Math.Clamp(pct, 24, 100);
         }
 
         outLPct = ScaleSide(rawL, _lastL2);
@@ -539,12 +684,9 @@ public sealed class DirectDualSenseClient : IDisposable
         dst[9] = freq;
     }
 
-    private void FlushOutputState(bool forceHapticsInit = false)
+    private void BuildCommonStateBlock(Span<byte> p, bool hapticsAudioMode, long nowMs)
     {
-        var transport = _transport;
-        if (transport is not { IsOpen: true }) return;
-
-        long nowMs = Environment.TickCount64;
+        p.Clear();
         if ((_rumbleR | _rumbleL) != 0 && nowMs >= _rumbleUntilMs)
         {
             _rumbleR = 0;
@@ -561,12 +703,9 @@ public sealed class DirectDualSenseClient : IDisposable
         byte effL = Math.Max(_rumbleL, Math.Max(_gameRumbleL, synthL));
         byte effR = Math.Max(_rumbleR, Math.Max(_gameRumbleR, synthR));
 
-        Span<byte> p = stackalloc byte[47];
-        p.Clear();
-
-        if (forceHapticsInit)
+        if (hapticsAudioMode)
         {
-            // ds5-untethered SetHapticsMode: PowerSaveControl | HapticsLowPass | MotorPowerControl (0x62), p[9]=0, p[36]=0
+            // ds5-untethered SetHapticsMode: clear compatible rumble, enable HapticsLowPass | PowerSaveControl | MotorPowerControl (0x62)
             p[1] |= 0x62;
         }
         else if ((effR | effL) != 0)
@@ -590,7 +729,9 @@ public sealed class DirectDualSenseClient : IDisposable
         p[8] = _micLedMode;
         p[37] = (byte)(_speakerGain & 0x07);
 
-        ComputeDynamicImpulsePct(_gameRumbleL, _gameRumbleR, nowMs, out byte impLPct, out byte impRPct);
+        ComputeDynamicImpulsePct(nowMs, out byte impLPct, out byte impRPct);
+        LiveImpPctL = impLPct;
+        LiveImpPctR = impRPct;
 
         if (_trigROverride)
         {
@@ -639,6 +780,79 @@ public sealed class DirectDualSenseClient : IDisposable
             p[45] = _ledG;
             p[46] = _ledB;
         }
+    }
+
+    private void Flush0x36HapticState(long nowMs)
+    {
+        var transport = _transport;
+        if (transport is not { IsOpen: true } || !transport.IsBluetooth) return;
+
+        const int rptLen = 398;
+        var rpt = new byte[rptLen];
+        rpt[0] = 0x36;
+        rpt[1] = (byte)((_btSeq++ & 0x0F) << 4);
+        rpt[2] = 0x91; rpt[3] = 0x07;
+        rpt[4] = 0xFE;
+        rpt[9] = 0x20;
+        rpt[10] = _audioCtr++;
+        rpt[11] = 0x90; rpt[12] = 63;
+
+        BuildCommonStateBlock(rpt.AsSpan(13, 63), hapticsAudioMode: true, nowMs);
+
+        rpt[76] = 0x92; rpt[77] = 64;
+        if (nowMs < _waveTestUntilMs)
+        {
+            float twoPi = MathF.PI * 2f;
+            float inc = twoPi * _waveTestFreqHz / 3000f;
+            for (int i = 0; i < 32; i++)
+            {
+                sbyte v = (sbyte)Math.Clamp((int)MathF.Round(MathF.Sin(_wavePhase) * _waveTestAmp), -127, 127);
+                rpt[78 + i * 2] = (byte)v;
+                rpt[78 + i * 2 + 1] = (byte)v;
+                _wavePhase += inc;
+                if (_wavePhase >= twoPi) _wavePhase -= twoPi;
+            }
+        }
+        else if (nowMs < _audioPcmUntilMs)
+        {
+            Buffer.BlockCopy(_audioPcm64, 0, rpt, 78, 64);
+        }
+
+        WriteBtReportCrc(rpt, rptLen);
+        lock (_txLock)
+        {
+            _wasStreaming0x36 = true;
+            transport.WriteOutputReport(rpt);
+        }
+    }
+
+    private void SendSilence0x36Frame(IDirectDualSenseTransport transport)
+    {
+        const int rptLen = 398;
+        var rpt = new byte[rptLen];
+        rpt[0] = 0x36;
+        rpt[1] = (byte)((_btSeq++ & 0x0F) << 4);
+        rpt[2] = 0x91; rpt[3] = 0x07;
+        rpt[4] = 0xFE;
+        rpt[9] = 0x20;
+        rpt[10] = _audioCtr++;
+        rpt[11] = 0x90; rpt[12] = 63;
+        BuildCommonStateBlock(rpt.AsSpan(13, 63), hapticsAudioMode: true, Environment.TickCount64);
+        rpt[76] = 0x92; rpt[77] = 64;
+        WriteBtReportCrc(rpt, rptLen);
+        lock (_txLock)
+        {
+            transport.WriteOutputReport(rpt);
+        }
+    }
+
+    private void FlushOutputState(bool forceHapticsInit = false)
+    {
+        var transport = _transport;
+        if (transport is not { IsOpen: true }) return;
+
+        Span<byte> p = stackalloc byte[47];
+        BuildCommonStateBlock(p, forceHapticsInit, Environment.TickCount64);
 
         lock (_txLock)
         {

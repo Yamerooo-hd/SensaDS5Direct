@@ -187,6 +187,20 @@ public sealed class WindowsPlatformServices : IPlatformServices
     public GameDetectionResult InspectGameSupport(uint pid, string processName, string? exePath, bool allowLiveModuleScan = true)
         => GameSupportDetector.InspectGameSupport(pid, processName, exePath, allowLiveModuleScan);
 
+    public bool IsProcessAlive(uint pid)
+    {
+        if (pid == 0) return false;
+        try
+        {
+            using var p = Process.GetProcessById((int)pid);
+            return !p.HasExited;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     public void MoveMouseRelative(int dx, int dy) => SendMouse(0x0001, dx, dy, 0);
     public void MouseLeftClick(bool down) => SendMouse(down ? 0x0002u : 0x0004u, 0, 0, 0);
     public void MouseRightClick(bool down) => SendMouse(down ? 0x0008u : 0x0010u, 0, 0, 0);
@@ -441,7 +455,16 @@ public sealed class WindowsPlatformServices : IPlatformServices
         public bool WriteOutputReport(byte[] report)
         {
             if (!IsOpen || report.Length == 0) return false;
-            int targetLen = IsBluetooth && report[0] == 0x31 ? 78 : OutputReportLength;
+            int targetLen = IsBluetooth
+                ? report[0] switch
+                {
+                    0x31 => 78,
+                    0x32 => 142,
+                    0x36 => 398,
+                    0x39 => 547,
+                    _ => OutputReportLength
+                }
+                : OutputReportLength;
             var buf = report.Length == targetLen ? report : ResizePad(report, targetLen);
             lock (_writeLock)
             {
