@@ -29,6 +29,14 @@ public sealed class DirectDualSenseClient : IDisposable
     private byte _rumbleL;
     private long _rumbleUntilMs;
     private Timer? _rumbleTimer;
+    private byte _gameRumbleL;
+    private byte _gameRumbleR;
+    private int _impulseMode = 1;
+    private int _impulseStrengthPct = 85;
+    private volatile byte _lastL2;
+    private volatile byte _lastR2;
+    private bool _impulseActiveL;
+    private bool _impulseActiveR;
 
     private bool _btFullUnlocked;
     private ushort _rxHz;
@@ -37,16 +45,18 @@ public sealed class DirectDualSenseClient : IDisposable
     public bool IsBluetooth => _transport?.IsBluetooth ?? false;
     public string? ActiveDeviceName { get; private set; }
     public string? ActiveDevicePath { get; private set; }
+    public string? ActiveInstanceId { get; private set; }
+    public bool IsExclusive { get; private set; }
 
     public event Action<bool, string?>? ConnectionChanged;
     public event Action<TelemetrySample>? TelemetryReceived;
 
-    public bool Connect(IPlatformServices platform, DirectControllerProbe probe)
+    public bool Connect(IPlatformServices platform, DirectControllerProbe probe, bool exclusive = false)
     {
         long gen = Interlocked.Increment(ref _sessionGen);
         CloseCurrent(null);
 
-        var transport = platform.OpenDirectDualSense(probe);
+        var transport = platform.OpenDirectDualSense(probe, exclusive);
         if (transport == null || !transport.IsOpen)
             return false;
 
@@ -61,8 +71,12 @@ public sealed class DirectDualSenseClient : IDisposable
         _cts = cts;
         _btFullUnlocked = !transport.IsBluetooth;
         _rxHz = 0;
+        _gameRumbleL = 0;
+        _gameRumbleR = 0;
         ActiveDeviceName = probe.DisplayName;
         ActiveDevicePath = probe.DevicePath;
+        ActiveInstanceId = probe.InstanceId;
+        IsExclusive = exclusive;
 
         ConnectionChanged?.Invoke(true, probe.DisplayName);
 
@@ -185,6 +199,8 @@ public sealed class DirectDualSenseClient : IDisposable
 
                 if (TryBuildTelemetry(buf, n, transport.IsBluetooth, out var sample))
                 {
+                    _lastL2 = sample.L2;
+                    _lastR2 = sample.R2;
                     TelemetryReceived?.Invoke(sample);
                 }
             }
@@ -347,6 +363,33 @@ public sealed class DirectDualSenseClient : IDisposable
         TriggerTestPulse(amp, amp, ms);
     }
 
+    public void SetImpulseConfig(int impulseMode, int impulseStrengthPct)
+    {
+        _impulseMode = Math.Clamp(impulseMode, 0, 2);
+        _impulseStrengthPct = Math.Clamp(impulseStrengthPct, 0, 100);
+        RequestFlush();
+    }
+
+    public void SetGameRumble(byte leftHeavy, byte rightLight)
+    {
+        if (_gameRumbleL == leftHeavy && _gameRumbleR == rightLight)
+            return;
+        _gameRumbleL = leftHeavy;
+        _gameRumbleR = rightLight;
+        RequestFlush();
+    }
+
+    private static void WriteImpulseTriggerEffect(Span<byte> dst, byte strengthByte)
+    {
+        // DualSense 0x26 pulse resistance block matching Firmware/Core trigger encoding
+        dst.Clear();
+        dst[0] = 0x26;
+        dst[1] = 0x90;
+        dst[2] = 0x0A;
+        dst[3] = strengthByte;
+        dst[9] = 18; // Hz
+    }
+
     private void FlushOutputState(bool forceHapticsInit = false)
     {
         var transport = _transport;
@@ -355,15 +398,18 @@ public sealed class DirectDualSenseClient : IDisposable
         Span<byte> p = stackalloc byte[47];
         p.Clear();
 
+        byte effL = Math.Max(_rumbleL, _gameRumbleL);
+        byte effR = Math.Max(_rumbleR, _gameRumbleR);
+
         if (forceHapticsInit)
         {
             p[1] |= 0x62;
         }
-        else if ((_rumbleR | _rumbleL) != 0)
+        else if ((effR | effL) != 0)
         {
             p[0] |= 0x03;
-            p[2] = _rumbleR;
-            p[3] = _rumbleL;
+            p[2] = effR;
+            p[3] = effL;
             p[38] |= 0x04;
         }
         else
@@ -379,14 +425,26 @@ public sealed class DirectDualSenseClient : IDisposable
         p[8] = _micLedMode;
         p[37] = (byte)(_speakerGain & 0x07);
 
+        int gamePeak = Math.Max(_gameRumbleL, _gameRumbleR);
+        bool allowImpL = !_trigLOverride && _impulseMode != 0 && _impulseStrengthPct > 0 && gamePeak > 14 && (_impulseMode == 1 || _lastL2 > 25);
+        bool allowImpR = !_trigROverride && _impulseMode != 0 && _impulseStrengthPct > 0 && gamePeak > 14 && (_impulseMode == 1 || _lastR2 > 25);
+
         if (_trigROverride)
         {
             p[0] |= 0x04;
             _trigR.AsSpan().CopyTo(p.Slice(10, 11));
         }
-        else if (_pendingResetTrigR)
+        else if (allowImpR)
+        {
+            _impulseActiveR = true;
+            p[0] |= 0x04;
+            byte impStr = (byte)Math.Clamp(gamePeak * _impulseStrengthPct / 100, 35, 230);
+            WriteImpulseTriggerEffect(p.Slice(10, 11), impStr);
+        }
+        else if (_pendingResetTrigR || _impulseActiveR)
         {
             _pendingResetTrigR = false;
+            _impulseActiveR = false;
             p[0] |= 0x04;
             p[10] = 0x05;
         }
@@ -396,9 +454,17 @@ public sealed class DirectDualSenseClient : IDisposable
             p[0] |= 0x08;
             _trigL.AsSpan().CopyTo(p.Slice(21, 11));
         }
-        else if (_pendingResetTrigL)
+        else if (allowImpL)
+        {
+            _impulseActiveL = true;
+            p[0] |= 0x08;
+            byte impStr = (byte)Math.Clamp(gamePeak * _impulseStrengthPct / 100, 35, 230);
+            WriteImpulseTriggerEffect(p.Slice(21, 11), impStr);
+        }
+        else if (_pendingResetTrigL || _impulseActiveL)
         {
             _pendingResetTrigL = false;
+            _impulseActiveL = false;
             p[0] |= 0x08;
             p[21] = 0x05;
         }

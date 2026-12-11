@@ -17,6 +17,16 @@ public sealed class AppSettings
     public int SpeakerVolumePct { get; set; } = 100;
     public int SpeakerGain { get; set; } = 6;
 
+    // Virtual Xbox 360 & Game Auto-Switch settings
+    public int OutputMode { get; set; } = 0; // 0=Auto (Per-Game), 1=DualSense (Native), 2=Xbox 360 (Virtual)
+    public bool PreferDualSenseWhenBoth { get; set; } = true;
+    public int StickDeadzonePct { get; set; } = 4;
+    public int StickCurve { get; set; }
+    public int StickOuterDzPct { get; set; }
+    public int StickAntiDzPct { get; set; }
+    public int ImpulseTriggerMode { get; set; } = 1; // 0=Off, 1=Always, 2=WhenPulled
+    public int ImpulseTriggerStrengthPct { get; set; } = 85;
+
     public bool MinimizeToTray { get; set; } = true;
     public bool StartWithWindows { get; set; } = false;
 
@@ -59,6 +69,13 @@ public sealed class AppSettings
                 var s = JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(FilePath)) ?? new();
                 s.SpeakerVolumePct = Math.Clamp(s.SpeakerVolumePct, 0, 100);
                 s.SpeakerGain = Math.Clamp(s.SpeakerGain, 1, 7);
+                s.OutputMode = Math.Clamp(s.OutputMode, 0, 2);
+                s.StickDeadzonePct = Math.Clamp(s.StickDeadzonePct, 0, 25);
+                s.StickCurve = Math.Clamp(s.StickCurve, 0, 2);
+                s.StickOuterDzPct = Math.Clamp(s.StickOuterDzPct, 0, 15);
+                s.StickAntiDzPct = Math.Clamp(s.StickAntiDzPct, 0, 20);
+                s.ImpulseTriggerMode = Math.Clamp(s.ImpulseTriggerMode, 0, 2);
+                s.ImpulseTriggerStrengthPct = Math.Clamp(s.ImpulseTriggerStrengthPct, 0, 100);
                 s.TouchpadSens = Math.Clamp(s.TouchpadSens, 0.3, 3.5);
                 s.GyroSens = Math.Clamp(s.GyroSens, 0.01, 0.15);
                 s.MicLedMode = (byte)Math.Clamp((int)s.MicLedMode, 0, 2);
