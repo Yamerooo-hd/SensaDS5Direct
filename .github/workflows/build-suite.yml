@@ -1,0 +1,159 @@
+name: Build SensaDS5Direct Suite
+
+on:
+  push:
+    branches:
+      - main
+      - release
+  workflow_dispatch:
+
+jobs:
+  determine-version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+      dotnet_version: ${{ steps.ver.outputs.dotnet_version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compute incremental version (1.0 -> 1.1 ... -> 1.9 -> 2.0)
+        id: ver
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, subprocess, pathlib
+
+          ref = os.environ.get("GITHUB_REF", "")
+          base_ver = pathlib.Path("VERSION").read_text().strip() if pathlib.Path("VERSION").exists() else "1.0"
+
+          def parse_mm(v):
+              m = re.match(r"^v?([1-9][0-9]*)\.([0-9]+)$", v.strip())
+              return (int(m.group(1)), int(m.group(2))) if m else None
+
+          versions = []
+          try:
+              out = subprocess.check_output(
+                  ["gh", "release", "list", "--repo", os.environ["GH_REPO"], "--limit", "100", "--json", "tagName"],
+                  text=True
+              )
+              for item in json.loads(out):
+                  mm = parse_mm(item.get("tagName", ""))
+                  if mm:
+                      versions.append(mm)
+          except Exception as e:
+              print("gh release list note:", e)
+
+          if ref == "refs/heads/release":
+              if not versions:
+                  mm = parse_mm(base_ver) or (1, 0)
+              else:
+                  hi = max(versions)
+                  mm = (hi[0] + 1, 0) if hi[1] >= 9 else (hi[0], hi[1] + 1)
+          else:
+              mm = max(versions) if versions else (parse_mm(base_ver) or (1, 0))
+
+          ver = f"{mm[0]}.{mm[1]}"
+          tag = f"v{ver}"
+          dotnet_ver = f"{ver}.0"
+          print(f"Resolved version={ver} tag={tag} dotnet_version={dotnet_ver}")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+              fh.write(f"version={ver}\ntag={tag}\ndotnet_version={dotnet_ver}\n")
+          PY
+
+  build-windows:
+    needs: determine-version
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Publish single-file win-x64 app
+        run: |
+          dotnet publish app/SensaDS5Control.App/SensaDS5Control.App.csproj `
+            -c Release -r win-x64 --self-contained true `
+            -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
+            -p:Version=${{ needs.determine-version.outputs.dotnet_version }} `
+            -o dist-win
+
+      - name: Package Portable ZIP
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-portable, dist-packages | Out-Null
+          Copy-Item dist-win\SensaDS5Direct.exe dist-portable\
+          Copy-Item README.md, LICENSE, CREDITS.md dist-portable\
+          Compress-Archive -Path dist-portable\* -DestinationPath dist-packages\SensaDS5Direct-Portable-win-x64.zip -Force
+
+      - name: Build Windows Installer (.exe) via Inno Setup
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $iscc)) {
+            $cmd = Get-Command iscc.exe -ErrorAction SilentlyContinue
+            if ($cmd) { $iscc = $cmd.Source }
+            else {
+              choco install innosetup --no-progress -y
+              $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            }
+          }
+          $ver = "${{ needs.determine-version.outputs.version }}"
+          & $iscc "/DAppVersion=$ver" "packaging/windows/SensaDS5Direct.iss"
+          Get-ChildItem dist-packages | Select-Object Name, Length
+
+      - name: Upload Windows EXE artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sensa-ds5-direct-win-x64
+          path: dist-win/*
+
+      - name: Upload Windows Setup Installer & Portable ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: sensa-ds5-direct-packages
+          path: dist-packages/*
+
+  publish-release:
+    if: github.ref == 'refs/heads/release'
+    needs: [determine-version, build-windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download Windows single-file EXE
+        uses: actions/download-artifact@v4
+        with:
+          name: sensa-ds5-direct-win-x64
+          path: release-stage/win
+
+      - name: Download Windows Setup & Portable packages
+        uses: actions/download-artifact@v4
+        with:
+          name: sensa-ds5-direct-packages
+          path: release-stage/pkg
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          VER="${{ needs.determine-version.outputs.version }}"
+          TAG="${{ needs.determine-version.outputs.tag }}"
+          mkdir -p release-assets
+          cp release-stage/win/SensaDS5Direct.exe release-assets/
+          cp release-stage/pkg/* release-assets/
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+            gh release edit "$TAG" --latest
+          else
+            gh release create "$TAG" release-assets/* \
+              --target "$GITHUB_SHA" \
+              --title "SensaDS5Direct ${TAG}" \
+              --notes "Automated release build from release branch (Windows USB Wired & PC Bluetooth suite ${TAG})." \
+              --latest
+          fi
