@@ -39,7 +39,8 @@ public sealed record DirectControllerProbe(
     ushort ProductId,
     int InputReportLength,
     int OutputReportLength,
-    string InstanceId = "");
+    string InstanceId = "",
+    int FeatureReportLength = 0);
 
 public interface IDirectDualSenseTransport : IDisposable
 {
@@ -48,9 +49,18 @@ public interface IDirectDualSenseTransport : IDisposable
     string DeviceName { get; }
     int InputReportLength { get; }
     int OutputReportLength { get; }
+    int FeatureReportLength { get; }
     Task<int> ReadInputAsync(byte[] buffer, CancellationToken ct);
     bool WriteOutputReport(byte[] report);
     bool GetFeatureReport(byte[] report);
+}
+
+public interface IAudioHapticsService : IDisposable
+{
+    event Action<byte, byte, double, double>? HapticsUpdated;
+    void SetConfig(bool enabled, int gainPct);
+    void Start();
+    void Stop();
 }
 
 public interface IVirtualXboxService : IDisposable
@@ -68,6 +78,7 @@ public interface IPlatformServices
     IReadOnlyList<DirectControllerProbe> ProbeDirectControllers();
     IDirectDualSenseTransport? OpenDirectDualSense(DirectControllerProbe probe, bool exclusive = false);
     IVirtualXboxService CreateVirtualXboxService();
+    IAudioHapticsService CreateAudioHapticsService();
     (uint Pid, string ProcessName, string? ExePath)? GetForegroundProcessInfo();
     GameDetectionResult InspectGameSupport(uint pid, string processName, string? exePath, bool allowLiveModuleScan = true);
     void MoveMouseRelative(int dx, int dy);

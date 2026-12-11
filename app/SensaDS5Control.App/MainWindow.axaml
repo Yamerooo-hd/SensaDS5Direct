@@ -84,10 +84,10 @@
                 <TextBlock Text="Controller Tester" VerticalAlignment="Center" />
               </StackPanel>
             </Button>
-            <Button x:Name="NavHapticsBtn" Classes="nav" Click="OnNavClick" Tag="4" AutomationProperties.Name="Rumble &amp; Audio">
+            <Button x:Name="NavHapticsBtn" Classes="nav" Click="OnNavClick" Tag="4" AutomationProperties.Name="Haptics &amp; Audio">
               <StackPanel Orientation="Horizontal" Spacing="10">
                 <PathIcon Width="16" Height="16" Data="M 7,18 L 9,18 L 9,6 L 7,6 Z M 11,22 L 13,22 L 13,2 L 11,2 Z M 3,14 L 5,14 L 5,10 L 3,10 Z M 15,18 L 17,18 L 17,6 L 15,6 Z M 19,14 L 21,14 L 21,10 L 19,10 Z" />
-                <TextBlock Text="Rumble &amp; Audio" VerticalAlignment="Center" />
+                <TextBlock Text="Haptics &amp; Audio" VerticalAlignment="Center" />
               </StackPanel>
             </Button>
             <Button x:Name="NavTriggersBtn" Classes="nav" Click="OnNavClick" Tag="5" AutomationProperties.Name="Adaptive Triggers">
@@ -477,13 +477,33 @@
         </StackPanel>
       </ScrollViewer>
 
-      <!-- PAGE 4: RUMBLE & AUDIO -->
+      <!-- PAGE 4: HAPTICS, RUMBLE & AUDIO -->
       <ScrollViewer x:Name="Page4" Classes="page" IsVisible="False">
         <StackPanel Spacing="14">
           <StackPanel Spacing="2">
-            <TextBlock Classes="title" Text="Rumble &amp; Speaker Audio" />
-            <TextBlock Classes="dim" Text="Adjust controller speaker output gain over USB Wired / PC Bluetooth and test left &amp; right rumble actuators." />
+            <TextBlock Classes="title" Text="Haptics, Rumble &amp; Audio" />
+            <TextBlock Classes="dim" Text="Synthesize real-time DualSense vibrations &amp; impulse triggers from PC audio over USB Wired / PC Bluetooth, and test actuators." />
           </StackPanel>
+
+          <Border Classes="card">
+            <StackPanel Spacing="10">
+              <TextBlock Classes="hdr" Text="Game Audio-to-Haptics Engine (USB Wired &amp; Bluetooth)" />
+              <TextBlock Classes="dim" Text="Captures Windows game sound via low-latency WASAPI loopback to drive controller motors and 0x26 impulse triggers." TextWrapping="Wrap" />
+              <ComboBox x:Name="AudioHapticsModeCombo" HorizontalAlignment="Stretch" SelectionChanged="OnAudioHapticsModeChanged" />
+              <Grid ColumnDefinitions="120,*,55">
+                <TextBlock Text="Haptic Gain:" VerticalAlignment="Center" />
+                <Slider x:Name="AudioHapticsGainSlider" Grid.Column="1" Minimum="20" Maximum="250" Value="100"
+                        ValueChanged="OnAudioHapticsGainChanged" Margin="6,0" />
+                <TextBlock x:Name="AudioHapticsGainLabel" Grid.Column="2" Text="100%" VerticalAlignment="Center" HorizontalAlignment="Right" FontWeight="SemiBold" />
+              </Grid>
+              <Grid ColumnDefinitions="65,*,65,*" RowDefinitions="Auto">
+                <TextBlock Text="Left Peak:" VerticalAlignment="Center" FontSize="11.5" />
+                <ProgressBar x:Name="AudioHapticBarL" Grid.Column="1" Minimum="0" Maximum="100" Value="0" Height="8" Margin="4,0,12,0" />
+                <TextBlock Grid.Column="2" Text="Right Peak:" VerticalAlignment="Center" FontSize="11.5" />
+                <ProgressBar x:Name="AudioHapticBarR" Grid.Column="3" Minimum="0" Maximum="100" Value="0" Height="8" Margin="4,0,0,0" />
+              </Grid>
+            </StackPanel>
+          </Border>
 
           <Border Classes="card">
             <StackPanel Spacing="10">

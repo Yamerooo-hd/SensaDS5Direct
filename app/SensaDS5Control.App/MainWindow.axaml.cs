@@ -14,6 +14,7 @@ public partial class MainWindow : Window
     private readonly IPlatformServices _platform = new WindowsPlatformServices();
     private readonly DirectDualSenseClient _direct = new();
     private readonly IVirtualXboxService _xbox;
+    private readonly IAudioHapticsService _audioHaptics;
     private readonly MouseMapper _mouse = new();
     private readonly AppSettings _settings;
     private readonly DispatcherTimer _hotplugTimer;
@@ -43,6 +44,7 @@ public partial class MainWindow : Window
     private bool _loadingUi = true;
     private int _activeNavIndex;
     private volatile bool _wantXboxOutput;
+    private long _lastAudioBarUiMs;
     private volatile XboxStickTuning _stickTuning = new(4, 0, 0, 0);
     private VirtualDriverStatus _driverStatus = new(false, false, false, null);
 
@@ -59,6 +61,8 @@ public partial class MainWindow : Window
         _startMinimized = startMinimized;
         _xbox = _platform.CreateVirtualXboxService();
         _xbox.RumbleChanged += OnXboxRumbleChanged;
+        _audioHaptics = _platform.CreateAudioHapticsService();
+        _audioHaptics.HapticsUpdated += OnAudioHapticsUpdated;
 
         InitializeComponent();
         PopulateStaticCombos();
@@ -204,6 +208,13 @@ public partial class MainWindow : Window
             "Only While Trigger Pulled"
         };
 
+        AudioHapticsModeCombo.ItemsSource = new[]
+        {
+            "Off (Game Rumble Only)",
+            "Smart (Audio Haptics When Game Idle)",
+            "Always Blend (Audio + Game Rumble)"
+        };
+
         GyroActivationCombo.ItemsSource = new[]
         {
             "Hold L2 to Aim",
@@ -279,6 +290,14 @@ public partial class MainWindow : Window
         SpeakerVolLabel.Text = $"{_settings.SpeakerVolumePct}%";
         SpeakerGainSlider.Value = _settings.SpeakerGain;
         SpeakerGainLabel.Text = $"{_settings.SpeakerGain} / 7";
+
+        int ahMode = Math.Clamp(_settings.AudioHapticsMode, 0, 2);
+        int ahGain = Math.Clamp(_settings.AudioHapticsGainPct, 20, 250);
+        AudioHapticsModeCombo.SelectedIndex = ahMode;
+        AudioHapticsGainSlider.Value = ahGain;
+        AudioHapticsGainLabel.Text = $"{ahGain}%";
+        _direct.SetAudioHapticsMode(ahMode);
+        _audioHaptics.SetConfig(ahMode != 0, ahGain);
 
         ImpulseModeCombo.SelectedIndex = Math.Clamp(_settings.ImpulseTriggerMode, 0, 2);
         ImpulseStrengthSlider.Value = Math.Clamp(_settings.ImpulseTriggerStrengthPct, 0, 100);
@@ -674,6 +693,8 @@ public partial class MainWindow : Window
         _direct.SetSpeakerVolume(_settings.SpeakerVolumePct);
         _direct.SetSpeakerGain(_settings.SpeakerGain);
         _direct.SetMicLed(_settings.MicLedMode);
+        _direct.SetAudioHapticsMode(_settings.AudioHapticsMode);
+        _audioHaptics.SetConfig(_settings.AudioHapticsMode != 0, _settings.AudioHapticsGainPct);
         _direct.SetImpulseConfig(_settings.ImpulseTriggerMode, _settings.ImpulseTriggerStrengthPct);
         if (_settings.LedOverride) _direct.SetLed(_settings.LedR, _settings.LedG, _settings.LedB);
         else _direct.SetLedAuto();
@@ -695,11 +716,15 @@ public partial class MainWindow : Window
                 PortBadgeTxt.Text = modeLabel;
                 AppliedStatusBadgeTxt.Text = $"Active Link: {deviceOrReason ?? modeLabel} — settings apply immediately.";
                 PushSavedProfileToDirect();
+                if (_settings.AudioHapticsMode != 0)
+                    _audioHaptics.Start();
                 _ = ApplyEffectiveOutputModeAsync();
             }
             else
             {
+                _audioHaptics.Stop();
                 _mouse.ReleaseAllButtons(_platform);
+                _direct.SetAudioSynthRumble(0, 0);
                 _direct.SetGameRumble(0, 0);
                 _xbox.Stop();
                 SetConnectButton(connected: false);
@@ -1028,6 +1053,49 @@ public partial class MainWindow : Window
         _settings.SpeakerGain = val;
         _settings.Save();
         _direct.SetSpeakerGain(val);
+    }
+
+    private void OnAudioHapticsModeChanged(object? sender, SelectionChangedEventArgs e) => ApplyAudioHapticsSettings();
+    private void OnAudioHapticsGainChanged(object? sender, RangeBaseValueChangedEventArgs e) => ApplyAudioHapticsSettings();
+
+    private void ApplyAudioHapticsSettings()
+    {
+        if (_loadingUi) return;
+        int mode = Math.Clamp(AudioHapticsModeCombo.SelectedIndex, 0, 2);
+        int gain = Math.Clamp((int)Math.Round(AudioHapticsGainSlider.Value), 20, 250);
+        AudioHapticsGainLabel.Text = $"{gain}%";
+        _settings.AudioHapticsMode = mode;
+        _settings.AudioHapticsGainPct = gain;
+        _settings.Save();
+
+        _direct.SetAudioHapticsMode(mode);
+        _audioHaptics.SetConfig(mode != 0, gain);
+        if (mode != 0 && _direct.IsConnected)
+            _audioHaptics.Start();
+        else
+        {
+            _audioHaptics.Stop();
+            _direct.SetAudioSynthRumble(0, 0);
+            AudioHapticBarL.Value = 0;
+            AudioHapticBarR.Value = 0;
+        }
+    }
+
+    private void OnAudioHapticsUpdated(byte leftMotor, byte rightMotor, double peakL, double peakR)
+    {
+        if (_direct.IsConnected)
+            _direct.SetAudioSynthRumble(leftMotor, rightMotor);
+
+        long now = Environment.TickCount64;
+        if (_activeNavIndex == 4 && now - Volatile.Read(ref _lastAudioBarUiMs) >= 40)
+        {
+            Volatile.Write(ref _lastAudioBarUiMs, now);
+            Dispatcher.UIThread.Post(() =>
+            {
+                AudioHapticBarL.Value = peakL;
+                AudioHapticBarR.Value = peakR;
+            }, DispatcherPriority.Background);
+        }
     }
 
     private void OnImpulseModeChanged(object? sender, SelectionChangedEventArgs e) => ApplyImpulseSettings();
@@ -1405,6 +1473,7 @@ public partial class MainWindow : Window
     {
         Program.RestoreRequested -= RestoreFromTray;
         _xbox.RumbleChanged -= OnXboxRumbleChanged;
+        _audioHaptics.HapticsUpdated -= OnAudioHapticsUpdated;
         if (_trayIcon != null)
         {
             _trayIcon.IsVisible = false;
@@ -1413,6 +1482,7 @@ public partial class MainWindow : Window
         _hotplugTimer.Stop();
         _gameWatchTimer.Stop();
         _mouse.ReleaseAllButtons(_platform);
+        _audioHaptics.Dispose();
         _direct.Dispose();
         _xbox.Dispose();
         base.OnClosed(e);
