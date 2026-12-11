@@ -19,7 +19,11 @@ internal static class GameSupportDetector
         "nvdisplay.container", "nvidia overlay", "nvidia share", "rtss",
         "rtsshooksloader64", "msiafterburner", "gameinputredistservice",
         "hidhideclient", "hidhidecli", "pickerhost", "textinputhost",
-        "crosshairx", "losslessscaling", "antigravity"
+        "crosshairx", "losslessscaling", "antigravity", "whatsapp", "whatsapp.root",
+        "telegram", "teams", "ms-teams", "outlook", "olk", "winword", "excel",
+        "powerpnt", "phoneexperiencehost", "calculatorapp", "mspaint", "photos",
+        "snippingtool", "screenclippinghost", "vlc", "obs64", "audacity",
+        "claude", "cursor"
     };
 
     public static (uint Pid, string ProcessName, string? ExePath)? GetForegroundProcessInfo()
@@ -87,6 +91,7 @@ internal static class GameSupportDetector
     {
         string safeExe = exePath ?? "";
         if (IgnoredProcesses.Contains(processName) ||
+            processName.StartsWith("sensads5", StringComparison.OrdinalIgnoreCase) ||
             safeExe.Contains(@"\Windows\", StringComparison.OrdinalIgnoreCase) ||
             safeExe.Contains(@"\MicrosoftWindows.", StringComparison.OrdinalIgnoreCase))
         {
@@ -130,7 +135,6 @@ internal static class GameSupportDetector
         bool inKnownGameLibrary =
             safeExe.Contains(@"\steamapps\common\", StringComparison.OrdinalIgnoreCase) ||
             safeExe.Contains(@"\XboxGames\", StringComparison.OrdinalIgnoreCase) ||
-            safeExe.Contains(@"\WindowsApps\", StringComparison.OrdinalIgnoreCase) ||
             safeExe.Contains(@"\Epic Games\", StringComparison.OrdinalIgnoreCase) ||
             safeExe.Contains(@"\HYDRA\", StringComparison.OrdinalIgnoreCase) ||
             safeExe.Contains(@"\Games\", StringComparison.OrdinalIgnoreCase) ||

@@ -667,7 +667,7 @@ public partial class MainWindow : Window
             GameInputClassification.BothSupported => (
                 !_settings.PreferDualSenseWhenBoth,
                 $"{det.ProcessName} ({det.Summary}, Both) → {(_settings.PreferDualSenseWhenBoth ? "DualSense" : "Xbox 360")}"),
-            _ => (!_settings.PreferDualSenseWhenBoth, $"{det.ProcessName} ({det.Summary}) → {(_settings.PreferDualSenseWhenBoth ? "DualSense" : "Xbox 360")}")
+            _ => (false, $"{det.ProcessName} ({det.Summary}) → DualSense")
         };
     }
 
@@ -676,10 +676,17 @@ public partial class MainWindow : Window
         var (wantXbox, reason) = ResolveDesiredOutputMode();
         _wantXboxOutput = wantXbox;
 
+        // Never spin up Virtual Xbox when no physical controller is connected (prevents focus-change plug/unplug loops while idle)
+        bool shouldRunXbox = wantXbox && (_direct.IsConnected || _xbox.IsActive);
+        if (wantXbox && !_direct.IsConnected && !_xbox.IsActive)
+        {
+            reason = $"{reason} (waiting for controller)";
+        }
+
         string? startErr = null;
         bool activeXbox = false;
 
-        if (wantXbox)
+        if (shouldRunXbox)
         {
             _xboxStopHoldUntilMs = 0;
             if (!_xbox.IsActive)
