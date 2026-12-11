@@ -15,6 +15,7 @@ public sealed class WindowsVirtualXboxService : IVirtualXboxService
     private IXbox360Controller? _xbox;
     private HidHideControlService? _hidHide;
     private string? _blockedInstanceId;
+    private bool _appRegistered;
     private volatile bool _active;
 
     public bool IsActive => _active;
@@ -214,10 +215,16 @@ public sealed class WindowsVirtualXboxService : IVirtualXboxService
         {
             _hidHide ??= new HidHideControlService();
             var selfExe = Environment.ProcessPath;
-            if (!string.IsNullOrWhiteSpace(selfExe) && File.Exists(selfExe))
+            if (!_appRegistered && !string.IsNullOrWhiteSpace(selfExe) && File.Exists(selfExe))
             {
-                if (!_hidHide.ApplicationPaths.Contains(selfExe, StringComparer.OrdinalIgnoreCase))
+                string root = Path.GetPathRoot(selfExe) ?? "";
+                string relPath = selfExe.Substring(root.Length).TrimStart('\\');
+                bool alreadyListed = _hidHide.ApplicationPaths.Any(p =>
+                    string.Equals(p, selfExe, StringComparison.OrdinalIgnoreCase) ||
+                    (!string.IsNullOrEmpty(relPath) && p.EndsWith("\\" + relPath, StringComparison.OrdinalIgnoreCase)));
+                if (!alreadyListed)
                     _hidHide.AddApplicationPath(selfExe, false);
+                _appRegistered = true;
             }
             _hidHide.IsAppListInverted = false;
             _hidHide.IsActive = true;

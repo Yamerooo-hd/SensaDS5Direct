@@ -53,6 +53,11 @@ public partial class MainWindow : Window
     private long _lastAudioBarUiMs;
     private volatile XboxStickTuning _stickTuning = new(4, 0, 0, 0);
     private VirtualDriverStatus _driverStatus = new(false, false, false, null);
+    private long _xboxStopHoldUntilMs;
+    private long _directOfflineSinceMs;
+    private bool _userDisconnected;
+    private long _lastLiveStatusDumpMs;
+    private int _disconnectCount;
 
     private static readonly IBrush DotGreen = new SolidColorBrush(Color.Parse("#22C55E"));
     private static readonly IBrush DotGray = new SolidColorBrush(Color.Parse("#64748B"));
@@ -99,6 +104,7 @@ public partial class MainWindow : Window
         _direct.ConnectionChanged += OnDirectConnectionChanged;
         _direct.TelemetryReceived += OnTelemetryReceived;
 
+        _driverStatus = _xbox.ProbeDrivers();
         UpdateMicButtonText();
         UpdateOutputModeUi();
         _ = PollDirectControllersAsync();
@@ -433,7 +439,7 @@ public partial class MainWindow : Window
         _settings.OutputMode = mode;
         _settings.Save();
         UpdateOutputModeUi();
-        _ = ApplyEffectiveOutputModeAsync();
+        _ = ApplyEffectiveOutputModeAsync(immediateStop: true);
     }
 
     private void OnToggleBothPriorityClick(object? sender, RoutedEventArgs e)
@@ -441,7 +447,7 @@ public partial class MainWindow : Window
         _settings.PreferDualSenseWhenBoth = !_settings.PreferDualSenseWhenBoth;
         _settings.Save();
         UpdateOutputModeUi();
-        _ = ApplyEffectiveOutputModeAsync();
+        _ = ApplyEffectiveOutputModeAsync(immediateStop: true);
     }
 
     private void UpdateOutputModeUi()
@@ -490,12 +496,21 @@ public partial class MainWindow : Window
             var directProbe = await Task.Run(() => PickDirectController(connMode));
             if (directProbe == null)
             {
+                long nowMs = Environment.TickCount64;
+                if (_directOfflineSinceMs == 0)
+                    _directOfflineSinceMs = nowMs;
                 if (_direct.IsConnected)
                     _direct.Disconnect("Controller disconnected");
+                if (_xbox.IsActive && nowMs - _directOfflineSinceMs >= 3500)
+                    await Task.Run(() => _xbox.Stop());
                 return;
             }
 
-            bool wantExclusive = _wantXboxOutput && !_xbox.IsPhysicalHidden;
+            _directOfflineSinceMs = 0;
+            if (_userDisconnected)
+                return;
+
+            bool wantExclusive = _wantXboxOutput && !_xbox.IsPhysicalHidden && !_driverStatus.HidHideInstalled;
             bool needExclusiveSwitch = wantExclusive && !_direct.IsExclusive && !_triedExclusiveThisSession;
             if (wantExclusive && needExclusiveSwitch)
                 _triedExclusiveThisSession = true;
@@ -539,7 +554,8 @@ public partial class MainWindow : Window
                 _activeGameResult = null;
             }
 
-            if (needsRescan || activeGameExited)
+            bool pendingXboxStop = _xboxStopHoldUntilMs != 0 && now >= _xboxStopHoldUntilMs;
+            if (needsRescan || activeGameExited || pendingXboxStop)
             {
                 if (pidChanged)
                 {
@@ -550,11 +566,22 @@ public partial class MainWindow : Window
                 _lastSamePidScanMs = now;
 
                 var det = await Task.Run(() => _platform.InspectGameSupport(pid, procName, exePath, allowLiveModuleScan: true));
+                bool hasClassifiedActive = _activeGamePid != 0 && _activeGameResult != null &&
+                    _activeGameResult.Classification != GameInputClassification.UnknownGame &&
+                    _platform.IsProcessAlive(_activeGamePid);
+
                 if (det.Classification != GameInputClassification.NotGame)
                 {
-                    _activeGamePid = pid;
-                    _activeGameResult = det;
-                    _lastGameDetection = det;
+                    if (det.Classification != GameInputClassification.UnknownGame || !hasClassifiedActive)
+                    {
+                        _activeGamePid = pid;
+                        _activeGameResult = det;
+                        _lastGameDetection = det;
+                    }
+                    else
+                    {
+                        _lastGameDetection = _activeGameResult;
+                    }
                     _direct.SetAudioGameFocused(true);
                 }
                 else
@@ -562,7 +589,7 @@ public partial class MainWindow : Window
                     // Keep active game mode & ViGEm alive on Alt-Tab while game process is still running (stops USB plug/unplug chimes)
                     bool stillRunning = _activeGamePid != 0 && _platform.IsProcessAlive(_activeGamePid);
                     _lastGameDetection = stillRunning && _activeGameResult != null ? _activeGameResult : det;
-                    _direct.SetAudioGameFocused(false);
+                    _direct.SetAudioGameFocused(stillRunning);
                     if (!stillRunning)
                     {
                         _activeGamePid = 0;
@@ -571,7 +598,8 @@ public partial class MainWindow : Window
                 }
 
                 // Optional per-game profile auto-switch on focus
-                if (_settings.AutoSwitchProfiles && !_loadingUi && !string.Equals(procName, _lastForegroundProc, StringComparison.OrdinalIgnoreCase))
+                if (_settings.AutoSwitchProfiles && !_loadingUi && !string.IsNullOrWhiteSpace(procName) &&
+                    !string.Equals(procName, _lastForegroundProc, StringComparison.OrdinalIgnoreCase))
                 {
                     _lastForegroundProc = procName;
                     _settings.Profiles ??= [];
@@ -591,6 +619,7 @@ public partial class MainWindow : Window
 
                 await ApplyEffectiveOutputModeAsync();
             }
+            WriteLiveStatusSnapshot();
         }
         catch { }
         finally
@@ -642,7 +671,7 @@ public partial class MainWindow : Window
         };
     }
 
-    private async Task ApplyEffectiveOutputModeAsync()
+    private async Task ApplyEffectiveOutputModeAsync(bool immediateStop = false)
     {
         var (wantXbox, reason) = ResolveDesiredOutputMode();
         _wantXboxOutput = wantXbox;
@@ -652,6 +681,7 @@ public partial class MainWindow : Window
 
         if (wantXbox)
         {
+            _xboxStopHoldUntilMs = 0;
             if (!_xbox.IsActive)
             {
                 activeXbox = await Task.Run(() => _xbox.TryStart(_direct.ActiveInstanceId, out startErr));
@@ -669,10 +699,32 @@ public partial class MainWindow : Window
         }
         else if (_xbox.IsActive)
         {
-            await Task.Run(() => _xbox.Stop());
-            _direct.SetGameRumble(0, 0);
-            _triedExclusiveThisSession = false;
+            long nowMs = Environment.TickCount64;
+            bool shouldStopNow = immediateStop || _settings.OutputMode != 0;
+            if (!shouldStopNow)
+            {
+                if (_xboxStopHoldUntilMs == 0)
+                    _xboxStopHoldUntilMs = nowMs + 3000;
+                shouldStopNow = nowMs >= _xboxStopHoldUntilMs;
+            }
+
+            if (shouldStopNow)
+            {
+                _xboxStopHoldUntilMs = 0;
+                await Task.Run(() => _xbox.Stop());
+                _direct.SetGameRumble(0, 0);
+                _triedExclusiveThisSession = false;
+            }
+            else
+            {
+                activeXbox = true;
+            }
         }
+        else
+        {
+            _xboxStopHoldUntilMs = 0;
+        }
+        WriteLiveStatusSnapshot();
 
         await Dispatcher.UIThread.InvokeAsync(() =>
         {
@@ -727,10 +779,13 @@ public partial class MainWindow : Window
     {
         if (_direct.IsConnected)
         {
+            _userDisconnected = true;
             _direct.Disconnect("Disconnected by user");
+            await Task.Run(() => _xbox.Stop());
             return;
         }
 
+        _userDisconnected = false;
         int connMode = Math.Clamp(_settings.ConnectionMode, 0, 2);
         StatusText.Text = "Searching Controller...";
         var directProbe = await Task.Run(() => PickDirectController(connMode));
@@ -793,11 +848,12 @@ public partial class MainWindow : Window
             }
             else
             {
+                _disconnectCount++;
                 _audioHaptics.Stop();
                 _mouse.ReleaseAllButtons(_platform);
                 _direct.SetAudioSynthRumble(0, 0);
                 _direct.SetGameRumble(0, 0);
-                _xbox.Stop();
+                // Keep Virtual Xbox alive briefly across sub-second HID reconnects; PollDirectControllersAsync stops it after 3.5s offline.
                 SetConnectButton(connected: false);
                 StatusDot.Fill = DotGray;
                 StatusText.Text = "Disconnected";
@@ -908,6 +964,7 @@ public partial class MainWindow : Window
                         : "";
                     HapticDiagTxt.Text = $"ViGEm Rumble In: L={_direct.LiveGameRumbleL} R={_direct.LiveGameRumbleR} ({_direct.XboxFeedbackCount} pkts) • Impulse Out: L2={_direct.LiveImpPctL}% R2={_direct.LiveImpPctR}%{hhWarn}";
                 }
+                WriteLiveStatusSnapshot();
                 if (_activeNavIndex == 3)
                 {
                     UpdateTesterPage(uiSample);
@@ -972,6 +1029,51 @@ public partial class MainWindow : Window
             Canvas.SetTop(Touch1Dot, Math.Clamp(s.Touch1Y / 1080.0 * 94, 0, 94));
         }
         TouchTxt.Text = $"Touch 0: {(s.Touch0Down ? $"{s.Touch0X},{s.Touch0Y}" : "--")} | Touch 1: {(s.Touch1Down ? $"{s.Touch1X},{s.Touch1Y}" : "--")}";
+    }
+
+    private void WriteLiveStatusSnapshot()
+    {
+        long now = Environment.TickCount64;
+        long prev = Volatile.Read(ref _lastLiveStatusDumpMs);
+        if (now - prev < 500 || Interlocked.CompareExchange(ref _lastLiveStatusDumpMs, now, prev) != prev)
+            return;
+
+        try
+        {
+            string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "SensaDS5Direct");
+            Directory.CreateDirectory(dir);
+            var payload = new
+            {
+                TimestampUtc = DateTime.UtcNow.ToString("O"),
+                IsConnected = _direct.IsConnected,
+                IsBluetooth = _direct.IsBluetooth,
+                IsExclusive = _direct.IsExclusive,
+                BtRxHz = _direct.LiveRxHz,
+                TxOk = _direct.TxOkCount,
+                TxFail = _direct.TxFailCount,
+                IsWave0x36 = _direct.IsWaveStreaming0x36,
+                OutputModeSetting = _settings.OutputMode,
+                PreferDualSenseWhenBoth = _settings.PreferDualSenseWhenBoth,
+                SoundHapticsMode = _settings.SoundHapticsMode,
+                WantXbox = _wantXboxOutput,
+                XboxActive = _xbox.IsActive,
+                PhysicalHidden = _xbox.IsPhysicalHidden,
+                XboxFeedbackCount = _direct.XboxFeedbackCount,
+                GameRumbleL = _direct.LiveGameRumbleL,
+                GameRumbleR = _direct.LiveGameRumbleR,
+                ImpPctL = _direct.LiveImpPctL,
+                ImpPctR = _direct.LiveImpPctR,
+                ActiveGamePid = _activeGamePid,
+                ActiveGame = _activeGameResult?.ProcessName,
+                DetectClassification = _lastGameDetection?.Classification.ToString(),
+                DetectSummary = _lastGameDetection?.Summary,
+                DisconnectCount = _disconnectCount
+            };
+            File.WriteAllText(
+                Path.Combine(dir, "live_status.json"),
+                System.Text.Json.JsonSerializer.Serialize(payload, new System.Text.Json.JsonSerializerOptions { WriteIndented = true }));
+        }
+        catch { }
     }
 
     private void OnQuickTouchMouseClick(object? sender, RoutedEventArgs e)
