@@ -13,7 +13,13 @@ internal static class GameSupportDetector
         "powershell", "pwsh", "conhost", "windowsterminal", "dwm", "svchost", "devenv",
         "code", "chrome", "msedge", "firefox", "brave", "opera", "discord", "slack",
         "spotify", "steam", "steamwebhelper", "epicgameslauncher", "galaxyclient",
-        "battle.net", "upc", "eadesktop", "nvcontainer", "notepad", "notepad++"
+        "battle.net", "upc", "eadesktop", "nvcontainer", "notepad", "notepad++",
+        "gamebar", "gamebarftserver", "xboxgamebarwidgets", "xboxpcapp", "xboxpcappft",
+        "spotifyxboxgamebarwebview", "gamingservices", "gamingservicesnet",
+        "nvdisplay.container", "nvidia overlay", "nvidia share", "rtss",
+        "rtsshooksloader64", "msiafterburner", "gameinputredistservice",
+        "hidhideclient", "hidhidecli", "pickerhost", "textinputhost",
+        "crosshairx", "losslessscaling", "antigravity"
     };
 
     public static (uint Pid, string ProcessName, string? ExePath)? GetForegroundProcessInfo()
@@ -120,6 +126,16 @@ internal static class GameSupportDetector
             }
         }
 
+        bool hasHidSignal = signals.Any(s => s.Equals("hid.dll", StringComparison.OrdinalIgnoreCase));
+        bool inKnownGameLibrary =
+            safeExe.Contains(@"\steamapps\common\", StringComparison.OrdinalIgnoreCase) ||
+            safeExe.Contains(@"\XboxGames\", StringComparison.OrdinalIgnoreCase) ||
+            safeExe.Contains(@"\WindowsApps\", StringComparison.OrdinalIgnoreCase) ||
+            safeExe.Contains(@"\Epic Games\", StringComparison.OrdinalIgnoreCase) ||
+            safeExe.Contains(@"\HYDRA\", StringComparison.OrdinalIgnoreCase) ||
+            safeExe.Contains(@"\Games\", StringComparison.OrdinalIgnoreCase) ||
+            safeExe.Contains(@"\GOG Games\", StringComparison.OrdinalIgnoreCase);
+
         bool hasXInput = signals.Any(s => s.StartsWith("xinput", StringComparison.OrdinalIgnoreCase));
         bool hasGameInput = signals.Any(s =>
             s.Contains("gameinput", StringComparison.OrdinalIgnoreCase) ||
@@ -131,15 +147,15 @@ internal static class GameSupportDetector
             s.Contains("dualsense", StringComparison.OrdinalIgnoreCase) ||
             s.Contains("windualshock", StringComparison.OrdinalIgnoreCase) ||
             s.Contains("dualshock", StringComparison.OrdinalIgnoreCase));
+        if (!hasDualSenseSdk && (hasXInput || hasHidSignal || inKnownGameLibrary) && ReadPeDualSenseHint(safeExe))
+        {
+            hasDualSenseSdk = true;
+            signals.Add("DualSense (embedded SDK)");
+        }
         bool hasSdl = signals.Any(s =>
             s.StartsWith("sdl2", StringComparison.OrdinalIgnoreCase) ||
             s.StartsWith("sdl3", StringComparison.OrdinalIgnoreCase) ||
             s.StartsWith("rewired", StringComparison.OrdinalIgnoreCase));
-        bool inKnownGameLibrary =
-            safeExe.Contains(@"\steamapps\common\", StringComparison.OrdinalIgnoreCase) ||
-            safeExe.Contains(@"\XboxGames\", StringComparison.OrdinalIgnoreCase) ||
-            safeExe.Contains(@"\WindowsApps\", StringComparison.OrdinalIgnoreCase) ||
-            safeExe.Contains(@"\Epic Games\", StringComparison.OrdinalIgnoreCase);
         bool hasGraphicsOrEngine = signals.Any(s =>
             s.StartsWith("d3d11", StringComparison.OrdinalIgnoreCase) ||
             s.StartsWith("d3d12", StringComparison.OrdinalIgnoreCase) ||
@@ -349,6 +365,56 @@ internal static class GameSupportDetector
         }
         catch { }
         return list;
+    }
+
+    private static readonly object DualSenseHintLock = new();
+    private static readonly Dictionary<string, bool> DualSenseHintCache = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly byte[] SigDualSense = Encoding.ASCII.GetBytes("DualSense");
+    private static readonly byte[] SigLibScePad = Encoding.ASCII.GetBytes("libScePad");
+    private static readonly byte[] SigScePadInit = Encoding.ASCII.GetBytes("scePadInit");
+
+    private static bool ReadPeDualSenseHint(string? exePath)
+    {
+        if (string.IsNullOrWhiteSpace(exePath) || !File.Exists(exePath)) return false;
+        lock (DualSenseHintLock)
+        {
+            if (DualSenseHintCache.TryGetValue(exePath, out bool cached))
+                return cached;
+        }
+
+        bool found = false;
+        try
+        {
+            using var fs = new FileStream(exePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            const int chunkSize = 1024 * 1024;
+            const int overlap = 32;
+            const long maxScanBytes = 96L * 1024 * 1024;
+            var buf = new byte[chunkSize + overlap];
+            long scanned = 0;
+            int carry = 0;
+
+            while (scanned < maxScanBytes)
+            {
+                int read = fs.Read(buf, carry, chunkSize);
+                if (read <= 0) break;
+                var span = buf.AsSpan(0, carry + read);
+                if (span.IndexOf(SigDualSense) >= 0 || span.IndexOf(SigLibScePad) >= 0 || span.IndexOf(SigScePadInit) >= 0)
+                {
+                    found = true;
+                    break;
+                }
+                scanned += read;
+                carry = Math.Min(overlap, span.Length);
+                span.Slice(span.Length - carry, carry).CopyTo(buf);
+            }
+        }
+        catch { }
+
+        lock (DualSenseHintLock)
+        {
+            DualSenseHintCache[exePath] = found;
+        }
+        return found;
     }
 
     private static (bool Ok, List<string> Modules) TryEnumerateLoadedModules(uint pid)

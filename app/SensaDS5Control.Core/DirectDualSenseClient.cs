@@ -50,6 +50,8 @@ public sealed class DirectDualSenseClient : IDisposable
     private byte _waveTestAmp = 120;
     private long _waveTestUntilMs;
     private float _wavePhase;
+    private float _rumblePhaseL;
+    private float _rumblePhaseR;
     private bool _wasStreaming0x36;
     private int _impulseMode = 1;
     private int _impulseStrengthPct = 85;
@@ -72,6 +74,10 @@ public sealed class DirectDualSenseClient : IDisposable
     public byte LiveImpPctL { get; private set; }
     public byte LiveImpPctR { get; private set; }
     public long XboxFeedbackCount { get; private set; }
+    public long TxOkCount { get; private set; }
+    public long TxFailCount { get; private set; }
+    public bool IsWaveStreaming0x36 => _wasStreaming0x36;
+    public ushort LiveRxHz => _rxHz;
 
     public event Action<bool, string?>? ConnectionChanged;
     public event Action<TelemetrySample>? TelemetryReceived;
@@ -187,8 +193,9 @@ public sealed class DirectDualSenseClient : IDisposable
     {
         if (!isBt) return false;
         if (nowMs < _waveTestUntilMs) return true;
-        bool recentGame = (nowMs - Volatile.Read(ref _lastGameRumbleMs)) < 1200;
-        if ((_rumbleL | _rumbleR | _gameRumbleL | _gameRumbleR) == 0 && !recentGame &&
+        if ((_rumbleL | _rumbleR | _gameRumbleL | _gameRumbleR) != 0) return true;
+        bool recentGame = (nowMs - Volatile.Read(ref _lastGameRumbleMs)) < 450;
+        if (!recentGame &&
             _audioHapticsMode != 0 && (_audioHapticsMode == 2 || _audioGameFocused) &&
             nowMs < _audioPcmUntilMs)
             return true;
@@ -264,6 +271,8 @@ public sealed class DirectDualSenseClient : IDisposable
                     {
                         _wasStreaming0x36 = false;
                         SendSilence0x36Frame(transport);
+                        // Give DualSense BT firmware 15 ms to exit 0x36 audio haptics mode cleanly before 0x31 rumble
+                        await Task.Delay(15, ct);
                     }
                     FlushOutputState(forceHapticsInit: false);
                 }
@@ -545,7 +554,7 @@ public sealed class DirectDualSenseClient : IDisposable
 
         if (_transport?.IsBluetooth == true)
         {
-            bool anySignal = blk.PeakL > 0.05 || blk.PeakR > 0.05;
+            bool anySignal = blk.PeakL > 0.14 || blk.PeakR > 0.14;
             if (anySignal)
             {
                 Buffer.BlockCopy(blk.Pcm64, 0, _audioPcm64, 0, 64);
@@ -609,15 +618,15 @@ public sealed class DirectDualSenseClient : IDisposable
         if ((leftHeavy | rightLight) != 0)
         {
             Volatile.Write(ref _lastGameRumbleMs, now);
-            if (leftHeavy >= 6)
+            if (leftHeavy >= 36)
             {
                 _impHoldL = now < _impHoldUntilLMs ? Math.Max(_impHoldL, leftHeavy) : leftHeavy;
-                _impHoldUntilLMs = now + 85;
+                _impHoldUntilLMs = now + 40;
             }
-            if (rightLight >= 6)
+            if (rightLight >= 36)
             {
                 _impHoldR = now < _impHoldUntilRMs ? Math.Max(_impHoldR, rightLight) : rightLight;
-                _impHoldUntilRMs = now + 85;
+                _impHoldUntilRMs = now + 40;
             }
         }
         if (_gameRumbleL == leftHeavy && _gameRumbleR == rightLight)
@@ -646,22 +655,22 @@ public sealed class DirectDualSenseClient : IDisposable
             return;
         }
 
-        byte rawL = Math.Max(driveL, (byte)(driveR * 3 / 4));
-        byte rawR = Math.Max(driveR, (byte)(driveL * 3 / 4));
+        byte rawL = Math.Max(driveL, (byte)(driveR / 3));
+        byte rawR = Math.Max(driveR, (byte)(driveL / 3));
 
         byte ScaleSide(byte raw, byte pullDepth)
         {
-            if (raw < 6) return 0;
-            // Punchy active curve (36..100%) so even brief/light game rumbles drive unmistakable fp=3..7 kicks
-            int pct = 36 + (raw * 64 + 127) / 255;
+            if (raw < 36) return 0;
+            // Only kick adaptive triggers on distinct hits/recoil (>=14% rumble) instead of subtle ambient feedback
+            int pct = 16 + ((raw - 36) * 84 + 109) / 219;
             pct = (pct * _impulseStrengthPct + 50) / 100;
             if (_impulseMode == 2)
             {
-                if (pullDepth < 20) return 0;
-                int pullScale = 45 + ((pullDepth - 20) * 55 / 235);
+                if (pullDepth < 40) return 0;
+                int pullScale = 45 + ((pullDepth - 40) * 55 / 215);
                 pct = (pct * pullScale + 50) / 100;
             }
-            return (byte)Math.Clamp(pct, 24, 100);
+            return (byte)Math.Clamp(pct, 14, 100);
         }
 
         outLPct = ScaleSide(rawL, _lastL2);
@@ -703,7 +712,7 @@ public sealed class DirectDualSenseClient : IDisposable
         if (_impulseTestPct != 0 && nowMs >= _impulseTestUntilMs)
             _impulseTestPct = 0;
 
-        bool recentGameRumble = (nowMs - Volatile.Read(ref _lastGameRumbleMs)) < 1200;
+        bool recentGameRumble = (nowMs - Volatile.Read(ref _lastGameRumbleMs)) < 450;
         bool allowSynth = _audioHapticsMode != 0 && !recentGameRumble && (_audioHapticsMode == 2 || _audioGameFocused);
         byte synthL = allowSynth ? _synthRumbleL : (byte)0;
         byte synthR = allowSynth ? _synthRumbleR : (byte)0;
@@ -821,6 +830,42 @@ public sealed class DirectDualSenseClient : IDisposable
                 if (_wavePhase >= twoPi) _wavePhase -= twoPi;
             }
         }
+        else if ((Math.Max(_rumbleL, _gameRumbleL) | Math.Max(_rumbleR, _gameRumbleR)) != 0)
+        {
+            byte effL = Math.Max(_rumbleL, _gameRumbleL);
+            byte effR = Math.Max(_rumbleR, _gameRumbleR);
+            float ampL = effL == 0 ? 0f : 8f + MathF.Pow(effL / 255f, 1.35f) * 116f;
+            float ampR = effR == 0 ? 0f : 8f + MathF.Pow(effR / 255f, 1.35f) * 116f;
+            const float twoPi = MathF.PI * 2f;
+            const float incL = twoPi * 58f / 3000f;   // Deep bass thump for Left motor
+            const float incR = twoPi * 155f / 3000f;  // Crisp high-frequency tactile for Right motor
+
+            for (int i = 0; i < 32; i++)
+            {
+                sbyte sL = ampL <= 0f ? (sbyte)0 : (sbyte)Math.Clamp((int)MathF.Round(MathF.Sin(_rumblePhaseL) * ampL), -127, 127);
+                sbyte sR = ampR <= 0f ? (sbyte)0 : (sbyte)Math.Clamp((int)MathF.Round(MathF.Sin(_rumblePhaseR) * ampR), -127, 127);
+                rpt[78 + i * 2] = (byte)sL;
+                rpt[78 + i * 2 + 1] = (byte)sR;
+                if (ampL > 0f)
+                {
+                    _rumblePhaseL += incL;
+                    if (_rumblePhaseL >= twoPi) _rumblePhaseL -= twoPi;
+                }
+                else
+                {
+                    _rumblePhaseL = 0f;
+                }
+                if (ampR > 0f)
+                {
+                    _rumblePhaseR += incR;
+                    if (_rumblePhaseR >= twoPi) _rumblePhaseR -= twoPi;
+                }
+                else
+                {
+                    _rumblePhaseR = 0f;
+                }
+            }
+        }
         else if (nowMs < _audioPcmUntilMs)
         {
             Buffer.BlockCopy(_audioPcm64, 0, rpt, 78, 64);
@@ -830,7 +875,8 @@ public sealed class DirectDualSenseClient : IDisposable
         lock (_txLock)
         {
             _wasStreaming0x36 = true;
-            transport.WriteOutputReport(rpt);
+            if (transport.WriteOutputReport(rpt)) TxOkCount++;
+            else TxFailCount++;
         }
     }
 
@@ -850,7 +896,8 @@ public sealed class DirectDualSenseClient : IDisposable
         WriteBtReportCrc(rpt, rptLen);
         lock (_txLock)
         {
-            transport.WriteOutputReport(rpt);
+            if (transport.WriteOutputReport(rpt)) TxOkCount++;
+            else TxFailCount++;
         }
     }
 
@@ -873,7 +920,8 @@ public sealed class DirectDualSenseClient : IDisposable
                 rpt[2] = 0x10;
                 p.CopyTo(rpt.AsSpan(3, 47));
                 WriteBtReportCrc(rpt, rptLen);
-                transport.WriteOutputReport(rpt);
+                if (transport.WriteOutputReport(rpt)) TxOkCount++;
+                else TxFailCount++;
             }
             else
             {
@@ -881,7 +929,8 @@ public sealed class DirectDualSenseClient : IDisposable
                 var rpt = new byte[rptLen];
                 rpt[0] = 0x02;
                 p.CopyTo(rpt.AsSpan(1, 47));
-                transport.WriteOutputReport(rpt);
+                if (transport.WriteOutputReport(rpt)) TxOkCount++;
+                else TxFailCount++;
             }
         }
     }

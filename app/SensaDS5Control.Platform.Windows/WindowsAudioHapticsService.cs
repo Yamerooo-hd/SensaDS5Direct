@@ -314,7 +314,7 @@ public sealed class WindowsAudioHapticsService : IAudioHapticsService
             if (!_readyPcmValid) return ZeroPcm64;
             _readyPcmValid = false;
             float hPeak = MathF.Max(_hapticEnvL, _hapticEnvR);
-            if (hPeak <= 0.0035f) return ZeroPcm64;
+            if (hPeak <= 0.018f) return ZeroPcm64;
             var copy = new sbyte[64];
             Buffer.BlockCopy(_readyPcm, 0, copy, 0, 64);
             return copy;
@@ -329,7 +329,7 @@ public sealed class WindowsAudioHapticsService : IAudioHapticsService
             _slowEnvL *= 0.94f;
             _slowEnvR *= 0.94f;
             _refPeak = MathF.Max(0.06f, _refPeak * 0.996f);
-            _hapticRefPeak = MathF.Max(0.032f, _hapticRefPeak * 0.995f);
+            _hapticRefPeak = MathF.Max(0.055f, _hapticRefPeak * 0.995f);
         }
 
         public void ProcessBuffer(byte[] data, int frames, int channels, int bitsPerSample, bool isFloat, int gainPct)
@@ -410,8 +410,8 @@ public sealed class WindowsAudioHapticsService : IAudioHapticsService
                     _buildingIdx++;
                     if (_buildingIdx >= 32)
                     {
-                        // Adaptive boost so quiet precision games (e.g. Control Resonant 1..10% cues) feel tactile on 0x36 VCA
-                        float dynScale = Math.Clamp(0.08f / MathF.Max(0.025f, _hapticRefPeak), 1.4f, 3.6f);
+                        // Moderate dynamic normalization so only real bass/impact peaks trigger 0x36 without ambient buzz
+                        float dynScale = Math.Clamp(0.075f / MathF.Max(0.042f, _hapticRefPeak), 1.0f, 1.8f);
                         float gain = (gainPct / 100f) * dynScale;
                         for (int k = 0; k < 32; k++)
                         {
@@ -447,26 +447,26 @@ public sealed class WindowsAudioHapticsService : IAudioHapticsService
             if (maxHap > _hapticRefPeak)
                 _hapticRefPeak = MathF.Min(0.55f, _hapticRefPeak + 0.22f * (maxHap - _hapticRefPeak));
             else
-                _hapticRefPeak = MathF.Max(0.032f, _hapticRefPeak * 0.995f);
+                _hapticRefPeak = MathF.Max(0.055f, _hapticRefPeak * 0.995f);
         }
 
         public (byte L, byte R, double PeakL, double PeakR) ComputeOutput(int gainPct)
         {
-            const float MotorFloor = 0.010f;
-            const float HapticFloor = 0.0035f;
+            const float MotorFloor = 0.015f;
+            const float HapticFloor = 0.018f;
             float gain = gainPct / 100f;
 
             float NormMotor(float env)
             {
                 if (env <= MotorFloor) return 0f;
-                float n = (env - MotorFloor) / MathF.Max(0.035f, _refPeak - MotorFloor);
+                float n = (env - MotorFloor) / MathF.Max(0.045f, _refPeak - MotorFloor);
                 return Math.Clamp(n * gain, 0f, 1f);
             }
 
             float NormHaptic(float env)
             {
                 if (env <= HapticFloor) return 0f;
-                float n = (env - HapticFloor) / MathF.Max(0.020f, _hapticRefPeak - HapticFloor);
+                float n = (env - HapticFloor) / MathF.Max(0.040f, _hapticRefPeak - HapticFloor);
                 return Math.Clamp(n * gain, 0f, 1f);
             }
 
