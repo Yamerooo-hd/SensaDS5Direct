@@ -29,6 +29,9 @@ public partial class MainWindow : Window
     private uint _activeGamePid;
     private GameDetectionResult? _activeGameResult;
     private bool _triedExclusiveThisSession;
+    private ModeSwitchToastWindow? _toastOverlay;
+    private bool? _lastToastXbox;
+    private string? _lastToastGame;
 
     private bool _circTesting;
     private readonly double[] _circMaxL = new double[16];
@@ -691,6 +694,24 @@ public partial class MainWindow : Window
                 HeroModePill.Text = activeXbox ? $"Xbox 360 ({prefix})" : $"DualSense ({prefix})";
                 TesterLayoutBadge.Text = activeXbox ? $"Xbox 360 • {prefix}" : $"DualSense • {prefix}";
             }
+
+            var det = _lastGameDetection;
+            string? curGame = det != null && det.Classification != GameInputClassification.NotGame
+                ? det.ProcessName
+                : null;
+            bool newGameStarted = curGame != null && !string.Equals(curGame, _lastToastGame, StringComparison.OrdinalIgnoreCase);
+            bool modeChanged = _lastToastXbox != null && activeXbox != _lastToastXbox.Value;
+            if (newGameStarted || modeChanged)
+            {
+                _toastOverlay ??= new ModeSwitchToastWindow();
+                string toastTitle = activeXbox ? "Xbox 360 Mode" : "DualSense Mode";
+                string toastSub = curGame != null
+                    ? $"{curGame} sees {(activeXbox ? "Virtual Xbox 360" : "DualSense HID")}"
+                    : $"Active output: {(activeXbox ? "Virtual Xbox 360" : "DualSense HID")}";
+                _toastOverlay.ShowToast(toastTitle, toastSub, activeXbox);
+            }
+            _lastToastXbox = activeXbox;
+            _lastToastGame = curGame;
         });
     }
 
@@ -1537,6 +1558,7 @@ public partial class MainWindow : Window
         _hotplugTimer.Stop();
         _gameWatchTimer.Stop();
         _mouse.ReleaseAllButtons(_platform);
+        _toastOverlay?.ForceClose();
         _audioHaptics.Dispose();
         _direct.Dispose();
         _xbox.Dispose();

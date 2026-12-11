@@ -23,7 +23,9 @@ internal static class GameSupportDetector
             IntPtr hwnd = GetForegroundWindow();
             if (hwnd == IntPtr.Zero) return null;
             GetWindowThreadProcessId(hwnd, out uint pid);
-            if (pid == 0 || pid == (uint)Environment.ProcessId) return null;
+            if (pid == 0) return null;
+            if (pid == (uint)Environment.ProcessId)
+                return (pid, "sensads5direct", Environment.ProcessPath);
 
             string? exePath = QueryProcessPath(pid);
             string procName = !string.IsNullOrWhiteSpace(exePath)
@@ -39,6 +41,9 @@ internal static class GameSupportDetector
                 }
                 catch { return null; }
             }
+
+            if (string.IsNullOrWhiteSpace(exePath) && !string.IsNullOrWhiteSpace(procName) && !IgnoredProcesses.Contains(procName))
+                exePath = LookupInstalledGameExe(procName);
 
             // UWP / Microsoft Store / Xbox App games (e.g. Forza Horizon 5) sit inside ApplicationFrameHost's CoreWindow child
             if (string.Equals(procName, "ApplicationFrameHost", StringComparison.OrdinalIgnoreCase))
@@ -408,6 +413,87 @@ internal static class GameSupportDetector
         public string szModule;
         [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
         public string szExePath;
+    }
+
+    private static readonly object GameIndexLock = new();
+    private static Dictionary<string, string>? _gameExeIndex;
+    private static long _gameExeIndexBuiltMs;
+
+    private static string? LookupInstalledGameExe(string procName)
+    {
+        long now = Environment.TickCount64;
+        Dictionary<string, string>? idx;
+        lock (GameIndexLock)
+        {
+            if (_gameExeIndex == null || now - _gameExeIndexBuiltMs > 60_000)
+            {
+                _gameExeIndex = BuildInstalledGameExeIndex();
+                _gameExeIndexBuiltMs = now;
+            }
+            idx = _gameExeIndex;
+        }
+        return idx.TryGetValue(procName, out var path) ? path : null;
+    }
+
+    private static Dictionary<string, string> BuildInstalledGameExeIndex()
+    {
+        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var roots = new List<string>();
+        foreach (var d in DriveInfo.GetDrives())
+        {
+            if (!d.IsReady || d.DriveType != DriveType.Fixed) continue;
+            string r = d.RootDirectory.FullName;
+            roots.Add(Path.Combine(r, "SteamLibrary", "steamapps", "common"));
+            roots.Add(Path.Combine(r, "Program Files (x86)", "Steam", "steamapps", "common"));
+            roots.Add(Path.Combine(r, "XboxGames"));
+            roots.Add(Path.Combine(r, "Program Files", "Epic Games"));
+            roots.Add(Path.Combine(r, "Program Files", "EA Games"));
+            roots.Add(Path.Combine(r, "HYDRA"));
+            roots.Add(Path.Combine(r, "Games"));
+        }
+
+        foreach (var root in roots)
+        {
+            if (!Directory.Exists(root)) continue;
+            try
+            {
+                var stack = new Stack<(string Dir, int Depth)>();
+                stack.Push((root, 0));
+                int visited = 0;
+                while (stack.Count > 0 && visited < 400)
+                {
+                    var (dir, depth) = stack.Pop();
+                    visited++;
+                    try
+                    {
+                        foreach (var exe in Directory.EnumerateFiles(dir, "*.exe"))
+                        {
+                            string name = Path.GetFileNameWithoutExtension(exe);
+                            if (name.StartsWith("unins", StringComparison.OrdinalIgnoreCase) ||
+                                name.StartsWith("crash", StringComparison.OrdinalIgnoreCase) ||
+                                name.Contains("redist", StringComparison.OrdinalIgnoreCase) ||
+                                name.Contains("dxwebsetup", StringComparison.OrdinalIgnoreCase))
+                                continue;
+                            map.TryAdd(name, exe);
+                        }
+                        if (depth < 2)
+                        {
+                            foreach (var sub in Directory.EnumerateDirectories(dir))
+                            {
+                                string subName = Path.GetFileName(sub);
+                                if (subName.StartsWith("_", StringComparison.Ordinal) ||
+                                    subName.Equals("Content", StringComparison.OrdinalIgnoreCase) && depth >= 1)
+                                    continue;
+                                stack.Push((sub, depth + 1));
+                            }
+                        }
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+        }
+        return map;
     }
 
     private static uint FindUwpChildProcessPid(IntPtr parentHwnd, uint hostPid)
