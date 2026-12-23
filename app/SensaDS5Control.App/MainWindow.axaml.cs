@@ -1417,7 +1417,7 @@ public partial class MainWindow : Window
     {
         _circTesting = !_circTesting;
         BtnCircStart.Content = _circTesting ? "Stop Test" : "Start Test";
-        if (_circTesting && !CircLResultTxt.Text.Contains("/16", StringComparison.Ordinal))
+        if (_circTesting && CircLResultTxt.Text?.Contains("/16", StringComparison.Ordinal) != true)
             ResetCircularityBuffers();
     }
 

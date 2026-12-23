@@ -62,6 +62,8 @@ public sealed class DirectDualSenseClient : IDisposable
 
     private bool _btFullUnlocked;
     private ushort _rxHz;
+    private byte _lastBatteryPct = 100;
+    private byte _lastChargingState;
 
     public bool IsConnected => _transport is { IsOpen: true };
     public bool IsBluetooth => _transport?.IsBluetooth ?? false;
@@ -161,6 +163,8 @@ public sealed class DirectDualSenseClient : IDisposable
         ActiveDevicePath = null;
         _btFullUnlocked = false;
         _rxHz = 0;
+        _lastBatteryPct = 100;
+        _lastChargingState = 0;
 
         if (tr != null)
         {
@@ -376,6 +380,8 @@ public sealed class DirectDualSenseClient : IDisposable
 
             byte bat = (byte)(Math.Min(buf[off + 52] & 0x0F, 10) * 10);
             byte chg = (byte)((buf[off + 52] >> 4) & 0x0F);
+            _lastBatteryPct = bat;
+            _lastChargingState = chg;
 
             sample = new TelemetrySample(
                 FullMode0x31: true,
@@ -722,8 +728,13 @@ public sealed class DirectDualSenseClient : IDisposable
 
         if (hapticsAudioMode)
         {
-            // ds5-untethered SetHapticsMode: clear compatible rumble, enable HapticsLowPass | PowerSaveControl | MotorPowerControl (0x62)
+            // ds5-untethered SetHapticsMode: clear rumble bits, enable PowerSaveControl|HapticsLowPass|MotorPowerControl (0x62)
+            p[0] &= unchecked((byte)~0x03);
             p[1] |= 0x62;
+            p[2] = 0;
+            p[3] = 0;
+            p[9] = 0;  // PowerSave = 0
+            p[36] = 0; // MotorPowerReduction = 0
         }
         else if ((effR | effL) != 0)
         {
@@ -796,6 +807,14 @@ public sealed class DirectDualSenseClient : IDisposable
             p[44] = _ledR;
             p[45] = _ledG;
             p[46] = _ledB;
+        }
+        else if (_lastBatteryPct <= 10 && _lastChargingState == 0)
+        {
+            // Low-battery indicator: warm amber/red warning matching SensaBridge Pico firmware
+            p[1] |= 0x04;
+            p[44] = 255;
+            p[45] = 45;
+            p[46] = 0;
         }
     }
 
